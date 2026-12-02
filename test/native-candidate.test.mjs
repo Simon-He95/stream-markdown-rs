@@ -26,6 +26,28 @@ test('native candidate keeps source and block IDs independent across sessions', 
   }
 })
 
+test('native candidate extends the borrowed tail of a bounded inline preview', () => {
+  const session = createSession()
+  try {
+    const prefix = 'Intro **stable**'
+    const tail = ' long text'.repeat(180)
+    session.append(prefix)
+    session.append(tail)
+    const before = session.snapshot()[0]
+    assert.equal(before.children[1].type, 'strong')
+    session.append(' 中文')
+    const after = session.snapshot()[0]
+    assert.equal(after.children[1].type, 'strong')
+    assert.equal(after.children[2].content, `${tail} 中文`)
+    assert.equal(before.children[2].content, tail)
+    session.finish()
+    assert.equal(session.snapshot()[0].children[1].type, 'strong')
+  }
+  finally {
+    session.dispose()
+  }
+})
+
 test('native candidate applies reference backpatch and nested fence deltas', () => {
   const session = createSession()
   try {

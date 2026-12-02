@@ -249,6 +249,14 @@ function applyChange(nodes, roots, change) {
     case 'preview_inlines':
       block.previewInlines = change.nodes.length ? { parsed: change.nodes } : undefined
       break
+    case 'append_preview_text': {
+      const tail = block.previewInlines?.parsed.at(-1)
+      if (tail?.kind !== 'text' || !Array.isArray(tail.data) || tail.data[1] !== change.span[0])
+        throw new Error(`Noncontiguous native preview tail for block ${change.id}`)
+      tail.data[1] = change.span[1]
+      tail.span[1] = change.span[1]
+      break
+    }
     default:
       throw new Error(`Unsupported native Markdown update ${change.op}`)
   }

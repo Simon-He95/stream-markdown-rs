@@ -349,6 +349,14 @@ pub enum Change {
         id: BlockId,
         nodes: Vec<Inline>,
     },
+    /// Extends the last source-backed text node of a current inline overlay.
+    ///
+    /// The range starts at that node's previous end. Extend both the inline
+    /// span and its `Text::Source` span. The base block is updated separately.
+    AppendPreviewText {
+        id: BlockId,
+        span: Span,
+    },
 }
 
 #[derive(Debug)]

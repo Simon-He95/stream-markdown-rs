@@ -601,12 +601,6 @@ impl PreviewPrefix {
     }
 }
 
-struct CappedInlinePreview {
-    id: BlockId,
-    start: usize,
-    nodes: Vec<crate::Inline>,
-}
-
 pub(crate) struct Engine {
     options: Options,
     batch: bool,
@@ -623,7 +617,7 @@ pub(crate) struct Engine {
     preview: Option<BlockId>,
     row_preview_end: usize,
     inline_preview: Option<(BlockId, usize)>,
-    capped_inline_preview: Option<Box<CappedInlinePreview>>,
+    capped_inline_preview: Option<(BlockId, usize)>,
     preview_prefix: PreviewPrefix,
     preview_state: Option<Box<PreviewState>>,
     custom_closure: Option<Box<custom_closure::State>>,
@@ -1341,71 +1335,68 @@ impl Engine {
         mut limit: usize,
         output: &mut Output<'_>,
     ) {
-        if self
-            .capped_inline_preview
-            .as_ref()
-            .is_none_or(|cached| cached.id != id || cached.start != body.start)
-        {
-            while !source.is_char_boundary(limit) {
-                limit -= 1;
-            }
-            // The next real character is needed for flanking at the cutoff.
-            // Never retain a node that uses any part of that lookahead.
-            let lookahead = source[limit..body.end].chars().next().unwrap().len_utf8();
-            let prefix = Span::new(body.start, limit + lookahead);
-            self.metrics.preview_probe_bytes += prefix.end - prefix.start;
-            let mut nodes = if self.inline_preview_candidate(&source[Range::from(prefix)]) {
-                self.metrics.preview_inline_bytes += prefix.end - prefix.start;
-                match inline::parse_content(
-                    source,
-                    trim_span(source, prefix),
-                    &self.options,
-                    &self.refs,
-                    None,
-                ) {
-                    InlineContent::Parsed(nodes) => nodes,
-                    InlineContent::Plain(_) => Vec::new(),
-                    InlineContent::Fragments(_) => unreachable!(),
-                }
-            } else {
-                Vec::new()
-            };
-            if self.options.footnotes {
-                self.resolve_footnote_nodes(source, &mut nodes, false);
-            }
-            if !self.options.custom_tags.is_empty() {
-                nodes = custom_inline::group(source, nodes, prefix.end, &self.options, false);
-            }
-            let count = nodes
-                .iter()
-                .take_while(|node| node.span.end <= limit)
-                .count();
-            nodes.truncate(count);
-            // A source-backed plain suffix belongs to the one borrowed tail.
-            while nodes
-                .last()
-                .is_some_and(|node| matches!(node.kind, crate::InlineKind::Text(Text::Source(_))))
+        if self.capped_inline_preview == Some((id, body.start)) {
+            if let Some((active, end)) = self.inline_preview
+                && active == id
+                && end < body.end
             {
-                nodes.pop();
+                self.inline_preview = Some((id, body.end));
+                output.update(Change::AppendPreviewText {
+                    id,
+                    span: Span::new(end, body.end),
+                });
             }
-            self.capped_inline_preview = Some(Box::new(CappedInlinePreview {
-                id,
-                start: body.start,
-                nodes,
-            }));
+            return;
+        }
+        self.capped_inline_preview = Some((id, body.start));
+        while !source.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        // The next real character is needed for flanking at the cutoff.
+        // Never retain a node that uses any part of that lookahead.
+        let lookahead = source[limit..body.end].chars().next().unwrap().len_utf8();
+        let prefix = Span::new(body.start, limit + lookahead);
+        self.metrics.preview_probe_bytes += prefix.end - prefix.start;
+        let mut nodes = if self.inline_preview_candidate(&source[Range::from(prefix)]) {
+            self.metrics.preview_inline_bytes += prefix.end - prefix.start;
+            match inline::parse_content(
+                source,
+                trim_span(source, prefix),
+                &self.options,
+                &self.refs,
+                None,
+            ) {
+                InlineContent::Parsed(nodes) => nodes,
+                InlineContent::Plain(_) => Vec::new(),
+                InlineContent::Fragments(_) => unreachable!(),
+            }
+        } else {
+            Vec::new()
+        };
+        if self.options.footnotes {
+            self.resolve_footnote_nodes(source, &mut nodes, false);
+        }
+        if !self.options.custom_tags.is_empty() {
+            nodes = custom_inline::group(source, nodes, prefix.end, &self.options, false);
+        }
+        let count = nodes.iter().take_while(|node| node.span.end <= limit).count();
+        nodes.truncate(count);
+        // A source-backed plain suffix belongs to the one borrowed tail.
+        while nodes
+            .last()
+            .is_some_and(|node| matches!(node.kind, crate::InlineKind::Text(Text::Source(_))))
+        {
+            nodes.pop();
         }
 
-        let mut nodes = self.capped_inline_preview.as_ref().unwrap().nodes.clone();
         if let Some(last) = nodes.last() {
             // Use the block's published end directly. A long trailing space run
             // must not be rescanned on every append.
             let tail = Span::new(last.span.end, body.end);
-            if tail.start < tail.end {
-                nodes.push(crate::Inline {
-                    span: tail,
-                    kind: crate::InlineKind::Text(Text::Source(tail)),
-                });
-            }
+            nodes.push(crate::Inline {
+                span: tail,
+                kind: crate::InlineKind::Text(Text::Source(tail)),
+            });
             self.inline_preview = Some((id, body.end));
             output.update(Change::PreviewInlines { id, nodes });
         } else if self

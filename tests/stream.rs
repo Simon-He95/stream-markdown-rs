@@ -80,7 +80,7 @@ impl View {
                     };
                     assert!(content.close_inline_element(start, end));
                 }
-                Change::Preview { .. } | Change::PreviewInlines { .. } => {}
+                Change::Preview { .. } | Change::PreviewInlines { .. } | Change::AppendPreviewText { .. } => {}
                 change => panic!("unexpected nested change: {change:?}"),
             }
         }
@@ -1277,9 +1277,8 @@ fn an_existing_root_preview_can_refresh_once_when_an_append_crosses_its_budget()
 
     changes.clear();
     parser.append(" further", &mut changes).unwrap();
-    assert!(
-        matches!(changes.last(), Some(Change::PreviewInlines { nodes, .. }) if nodes.iter().filter(|node| matches!(node.kind, InlineKind::Code(_))).count() == 2)
-    );
+    assert!(matches!(changes.last(), Some(Change::AppendPreviewText { span, .. })
+        if parser.source(*span) == " further"));
 }
 
 #[test]
@@ -1295,25 +1294,36 @@ fn large_root_previews_keep_formatted_prefixes_and_one_exact_borrowed_tail() {
         let mut view = View::default();
         let mut changes = Vec::new();
         parser.append(first, &mut changes).unwrap();
+        if first.len() < source.len() {
+            view.apply(&mut changes);
+            parser.append(&source[first.len()..], &mut changes).unwrap();
+        }
+        let Some(Change::PreviewInlines { id, nodes }) = changes.last() else {
+            panic!("expected a bounded overlay before its tail grows: {changes:?}");
+        };
+        let id = *id;
+        let [before, strong, tail] = nodes.as_slice() else {
+            panic!("expected one strong span and one borrowed tail: {nodes:?}");
+        };
+        assert!(matches!(strong.kind, InlineKind::Strong(_)));
+        assert_eq!(parser.source(strong.span), "**stable**");
+        assert!(matches!(tail.kind, InlineKind::Text(Text::Source(span)) if span == tail.span));
+        assert_eq!(before.span.start, 0);
+        assert_eq!(before.span.end, strong.span.start);
+        assert_eq!(strong.span.end, tail.span.start);
+        assert_eq!(tail.span.end, parser.source_text().len());
         view.apply(&mut changes);
-        parser.append(&source[first.len()..], &mut changes).unwrap();
-        view.apply(&mut changes);
+
         let parsed = parser.metrics().preview_inline_bytes;
         for chunk in ["汉", "字", "🌙", " ", "long tail"] {
+            let start = parser.source_text().len();
             parser.append(chunk, &mut changes).unwrap();
-            let Some(Change::PreviewInlines { nodes, .. }) = changes.last() else {
-                panic!("expected an overlay for the expanded block: {changes:?}");
-            };
-            let [before, strong, tail] = nodes.as_slice() else {
-                panic!("expected one strong span and one borrowed tail: {nodes:?}");
-            };
-            assert!(matches!(strong.kind, InlineKind::Strong(_)));
-            assert_eq!(parser.source(strong.span), "**stable**");
-            assert!(matches!(tail.kind, InlineKind::Text(Text::Source(span)) if span == tail.span));
-            assert_eq!(before.span.start, 0);
-            assert_eq!(before.span.end, strong.span.start);
-            assert_eq!(strong.span.end, tail.span.start);
-            assert_eq!(tail.span.end, parser.source_text().len());
+            assert!(matches!(changes.as_slice(),
+                [Change::AppendText { id: base, span: plain },
+                 Change::AppendPreviewText { id: overlay, span: tail }]
+                if *base == id && *overlay == id && plain == tail
+                    && tail.start == start && parser.source(*tail) == chunk
+            ), "{changes:?}");
             view.apply(&mut changes);
         }
         assert!(parsed <= 1028 + prefix.len());

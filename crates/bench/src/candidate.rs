@@ -271,6 +271,23 @@ impl<P> Session<P> {
                 Change::PreviewInlines { id, nodes } => {
                     self.preview = (!nodes.is_empty()).then_some((id, nodes));
                 }
+                Change::AppendPreviewText { id, span } => {
+                    let Some(tail) = self.preview
+                        .as_mut()
+                        .filter(|(active, _)| *active == id)
+                        .and_then(|(_, nodes)| nodes.last_mut())
+                    else {
+                        return Err(format!("missing preview tail for node {}", id.0));
+                    };
+                    let stream_markdown_rs::InlineKind::Text(stream_markdown_rs::Text::Source(text)) = &mut tail.kind else {
+                        return Err(format!("unexpected preview tail for node {}", id.0));
+                    };
+                    if text.end != span.start {
+                        return Err(format!("noncontiguous preview tail for node {}", id.0));
+                    }
+                    text.end = span.end;
+                    tail.span.end = span.end;
+                }
                 change => {
                     return Err(format!(
                         "unsupported candidate change projection: {change:?}"
