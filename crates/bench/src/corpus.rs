@@ -33,6 +33,11 @@ pub fn source(case: &str, target: usize) -> Option<String> {
             "中文 **strong** and [link](/docs) with `code` 🙂. ",
             "\n",
         ),
+        "formatted-tail" => (
+            "Intro **stable** and [docs](/guide) with `code`. ",
+            "A long plain tail follows the formatted opening. 中文 ",
+            "",
+        ),
         "open-fence" => ("```rust\n", "let result = (42, \"example 中文\");\n", ""),
         "table" => (
             "| Name | Value |\n| --- | :---: |\n",

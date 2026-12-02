@@ -250,7 +250,9 @@ fn apply_changes(blocks: &mut StreamView, changes: &mut Vec<Change>) -> Result<(
                 };
                 assert!(content.close_inline_element(start, end));
             }
-            Change::Preview { .. } | Change::PreviewInlines { .. } => {}
+            Change::Preview { .. }
+            | Change::PreviewInlines { .. }
+            | Change::AppendPreviewText { .. } => {}
         }
     }
     Ok(())

@@ -360,6 +360,9 @@ fn change_value(change: &Change, source: &str) -> Value {
         Change::PreviewInlines { id, nodes } => {
             json!({ "op": "preview_inlines", "id": id.0, "nodes": inlines(nodes, source) })
         }
+        Change::AppendPreviewText { id, span: range } => {
+            json!({ "op": "append_preview_text", "id": id.0, "span": span(*range) })
+        }
         Change::Preview { id, hint } => {
             json!({ "op": "preview", "id": id.0, "hint": hint.as_ref().map(|hint| match hint {
                 PreviewHint::Table { table, loading } => json!({ "kind": "table", "data": table_value(table, source), "loading": loading }),

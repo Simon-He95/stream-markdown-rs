@@ -101,6 +101,15 @@ impl View {
                         self.previews.insert(id, nodes);
                     }
                 }
+                Change::AppendPreviewText { id, span } => {
+                    let tail = self.previews.get_mut(&id).unwrap().last_mut().unwrap();
+                    let InlineKind::Text(Text::Source(text)) = &mut tail.kind else {
+                        panic!("expected a borrowed preview tail: {tail:?}");
+                    };
+                    assert_eq!(text.end, span.start);
+                    text.end = span.end;
+                    tail.span.end = span.end;
+                }
                 change => panic!("unexpected nested change: {change:?}"),
             }
         }
