@@ -1050,7 +1050,13 @@ fn parse_scanned<S: Storage, const MATH: bool, const MARKSTREAM: bool>(
                     _ => true,
                 };
                 if pairable {
-                    let opener = flanking::<MARKSTREAM>(source, start, begin, i, end);
+                    let mut opener = flanking::<MARKSTREAM>(source, start, begin, i, end);
+                    let hold_terminal_closer = options.require_closing_strong && !MARKSTREAM;
+                    if hold_terminal_closer
+                        && ambiguous_strong_closer(source, begin, i, lex.preview_end)
+                    {
+                        opener.closes = false;
+                    }
                     if width <= 2 && opener.opens && !opener.closes {
                         let candidate = first_special_mode::<MATH, MARKSTREAM>(&bytes[i..end], gfm)
                             .map_or(end, |offset| i + offset);
@@ -1060,7 +1066,16 @@ fn parse_scanned<S: Storage, const MATH: bool, const MARKSTREAM: bool>(
                                 let closer = flanking::<MARKSTREAM>(
                                     source, start, candidate, close_end, end,
                                 );
-                                if closer.closes && !closer.opens {
+                                if closer.closes
+                                    && !closer.opens
+                                    && !(hold_terminal_closer
+                                        && ambiguous_strong_closer(
+                                            source,
+                                            candidate,
+                                            close_end,
+                                            lex.preview_end,
+                                        ))
+                                {
                                     // The nearest opener and a closer-only run pair before any outer delimiter.
                                     let children = vec![original(i, candidate)];
                                     i = close_end;
@@ -1470,6 +1485,23 @@ fn flanking<const MARKSTREAM: bool>(
         opens: left && (marker != b'_' || !right || before_p),
         closes: right && (marker != b'_' || !left || after_p),
     }
+}
+
+// EOF counts as whitespace, but a punctuation-adjacent run can lose its
+// closing role when the next non-punctuation character arrives.
+fn ambiguous_strong_closer(
+    source: &str,
+    start: usize,
+    end: usize,
+    preview_end: Option<usize>,
+) -> bool {
+    preview_end == Some(end)
+        && end - start >= 2
+        && matches!(source.as_bytes()[start], b'*' | b'_')
+        && source[..start]
+            .chars()
+            .next_back()
+            .is_some_and(is_punctuation)
 }
 
 fn matching(open: Delimiter, close: Delimiter) -> bool {

@@ -86,7 +86,9 @@ pub struct Options {
     pub footnotes: bool,
     /// Enables Markstream syntax and typography extensions.
     pub markstream: bool,
-    /// Requires a closing `**` before emitting strong emphasis.
+    /// Requires a closing delimiter before previewing strong emphasis. For
+    /// standard CommonMark/GFM, an ambiguous closer at the stream end waits
+    /// for right context. Final parsing always follows the selected grammar.
     pub require_closing_strong: bool,
     /// HTML-like element names that produce structured custom nodes.
     pub custom_tags: Vec<String>,

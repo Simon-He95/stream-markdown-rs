@@ -601,6 +601,12 @@ impl PreviewPrefix {
     }
 }
 
+struct CappedInlinePreview {
+    id: BlockId,
+    start: usize,
+    nodes: Vec<crate::Inline>,
+}
+
 pub(crate) struct Engine {
     options: Options,
     batch: bool,
@@ -617,6 +623,7 @@ pub(crate) struct Engine {
     preview: Option<BlockId>,
     row_preview_end: usize,
     inline_preview: Option<(BlockId, usize)>,
+    capped_inline_preview: Option<Box<CappedInlinePreview>>,
     preview_prefix: PreviewPrefix,
     preview_state: Option<Box<PreviewState>>,
     custom_closure: Option<Box<custom_closure::State>>,
@@ -655,6 +662,7 @@ impl Engine {
             preview: None,
             row_preview_end: 0,
             inline_preview: None,
+            capped_inline_preview: None,
             preview_prefix: PreviewPrefix::default(),
             preview_state: None,
             custom_closure: None,
@@ -840,6 +848,7 @@ impl Engine {
             return Ok(());
         }
         if final_input {
+            self.capped_inline_preview = None;
             if let Some(preview) = &mut self.preview_state {
                 for id in preview.pending_math.drain(..) {
                     output.update(Change::PreviewInlines {
@@ -1231,11 +1240,13 @@ impl Engine {
             });
         }
         self.inline_preview = None;
+        self.capped_inline_preview = None;
     }
 
     fn preview_inline(&mut self, source: &str, appended_bytes: usize, output: &mut Output<'_>) {
         const MAX_PREVIEW_BYTES: usize = 1024;
         if self.options.markstream && self.preview_container_paragraph(source, output) {
+            self.capped_inline_preview = None;
             return;
         }
         let target = match &self.active {
@@ -1263,8 +1274,12 @@ impl Engine {
         };
         let Some((id, body)) = target else {
             self.inline_preview = None;
+            self.capped_inline_preview = None;
             return;
         };
+        if self.inline_preview == Some((id, body.end)) {
+            return;
+        }
         let size = body.end - body.start;
         // Refresh an existing root preview on the append that crosses the budget.
         // Only that append supplies extra work, and the total is still capped.
@@ -1275,42 +1290,131 @@ impl Engine {
             && self.inline_preview.is_some_and(|(previous, end)| {
                 previous == id && end.saturating_sub(body.start) <= MAX_PREVIEW_BYTES
             });
-        if size <= MAX_PREVIEW_BYTES || crossing_budget {
-            if self.inline_preview == Some((id, body.end)) {
-                return;
-            }
-            let (prefix_end, inspected) = if size >= 128 {
-                self.preview_prefix.advance(source, body)
+        if size > MAX_PREVIEW_BYTES {
+            let limit = if crossing_budget {
+                body.end - 1
             } else {
-                (body.start, 0)
+                body.start + MAX_PREVIEW_BYTES
             };
-            let tail = &source[prefix_end..body.end];
-            self.metrics.preview_probe_bytes += inspected + tail.len();
-            if self.inline_preview_candidate(tail) {
-                self.metrics.preview_inline_bytes += tail.len();
-                let mut nodes =
-                    inline::parse_preview_from(source, body, prefix_end, &self.options, &self.refs);
-                if self.options.footnotes {
-                    self.resolve_footnote_nodes(source, &mut nodes, false);
-                }
-                if !self.options.custom_tags.is_empty() {
-                    nodes = custom_inline::group(source, nodes, body.end, &self.options, true);
-                }
-                if self.options.markstream {
-                    preview_link_around_image(source, &mut nodes);
-                }
-                let trimmed = trim_span(source, body);
-                if !nodes.is_empty()
-                    && !matches!(nodes.as_slice(),
+            self.preview_capped_inline(source, id, body, limit, output);
+            return;
+        }
+        self.capped_inline_preview = None;
+        let (prefix_end, inspected) = if size >= 128 {
+            self.preview_prefix.advance(source, body)
+        } else {
+            (body.start, 0)
+        };
+        let tail = &source[prefix_end..body.end];
+        self.metrics.preview_probe_bytes += inspected + tail.len();
+        if self.inline_preview_candidate(tail) {
+            self.metrics.preview_inline_bytes += tail.len();
+            let mut nodes =
+                inline::parse_preview_from(source, body, prefix_end, &self.options, &self.refs);
+            if self.options.footnotes {
+                self.resolve_footnote_nodes(source, &mut nodes, false);
+            }
+            if !self.options.custom_tags.is_empty() {
+                nodes = custom_inline::group(source, nodes, body.end, &self.options, true);
+            }
+            if self.options.markstream {
+                preview_link_around_image(source, &mut nodes);
+            }
+            let trimmed = trim_span(source, body);
+            if !nodes.is_empty()
+                && !matches!(nodes.as_slice(),
                     [crate::Inline { kind: crate::InlineKind::Text(Text::Source(span)), .. }] if *span == trimmed)
-                {
-                    self.inline_preview = Some((id, body.end));
-                    output.update(Change::PreviewInlines { id, nodes });
-                    return;
-                }
+            {
+                self.inline_preview = Some((id, body.end));
+                output.update(Change::PreviewInlines { id, nodes });
+                return;
             }
         }
         self.clear_inline_preview(id, output);
+    }
+
+    fn preview_capped_inline(
+        &mut self,
+        source: &str,
+        id: BlockId,
+        body: Span,
+        mut limit: usize,
+        output: &mut Output<'_>,
+    ) {
+        if self
+            .capped_inline_preview
+            .as_ref()
+            .is_none_or(|cached| cached.id != id || cached.start != body.start)
+        {
+            while !source.is_char_boundary(limit) {
+                limit -= 1;
+            }
+            // The next real character is needed for flanking at the cutoff.
+            // Never retain a node that uses any part of that lookahead.
+            let lookahead = source[limit..body.end].chars().next().unwrap().len_utf8();
+            let prefix = Span::new(body.start, limit + lookahead);
+            self.metrics.preview_probe_bytes += prefix.end - prefix.start;
+            let mut nodes = if self.inline_preview_candidate(&source[Range::from(prefix)]) {
+                self.metrics.preview_inline_bytes += prefix.end - prefix.start;
+                match inline::parse_content(
+                    source,
+                    trim_span(source, prefix),
+                    &self.options,
+                    &self.refs,
+                    None,
+                ) {
+                    InlineContent::Parsed(nodes) => nodes,
+                    InlineContent::Plain(_) => Vec::new(),
+                    InlineContent::Fragments(_) => unreachable!(),
+                }
+            } else {
+                Vec::new()
+            };
+            if self.options.footnotes {
+                self.resolve_footnote_nodes(source, &mut nodes, false);
+            }
+            if !self.options.custom_tags.is_empty() {
+                nodes = custom_inline::group(source, nodes, prefix.end, &self.options, false);
+            }
+            let count = nodes
+                .iter()
+                .take_while(|node| node.span.end <= limit)
+                .count();
+            nodes.truncate(count);
+            // A source-backed plain suffix belongs to the one borrowed tail.
+            while nodes
+                .last()
+                .is_some_and(|node| matches!(node.kind, crate::InlineKind::Text(Text::Source(_))))
+            {
+                nodes.pop();
+            }
+            self.capped_inline_preview = Some(Box::new(CappedInlinePreview {
+                id,
+                start: body.start,
+                nodes,
+            }));
+        }
+
+        let mut nodes = self.capped_inline_preview.as_ref().unwrap().nodes.clone();
+        if let Some(last) = nodes.last() {
+            // Use the block's published end directly. A long trailing space run
+            // must not be rescanned on every append.
+            let tail = Span::new(last.span.end, body.end);
+            if tail.start < tail.end {
+                nodes.push(crate::Inline {
+                    span: tail,
+                    kind: crate::InlineKind::Text(Text::Source(tail)),
+                });
+            }
+            self.inline_preview = Some((id, body.end));
+            output.update(Change::PreviewInlines { id, nodes });
+        } else if self
+            .inline_preview
+            .is_some_and(|(previous, _)| previous == id)
+        {
+            self.inline_preview = None;
+            output.update(Change::PreviewInlines { id, nodes });
+        }
     }
 
     fn inline_preview_candidate(&self, text: &str) -> bool {
