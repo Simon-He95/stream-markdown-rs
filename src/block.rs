@@ -1379,7 +1379,10 @@ impl Engine {
         if !self.options.custom_tags.is_empty() {
             nodes = custom_inline::group(source, nodes, prefix.end, &self.options, false);
         }
-        let count = nodes.iter().take_while(|node| node.span.end <= limit).count();
+        let count = nodes
+            .iter()
+            .take_while(|node| node.span.end <= limit)
+            .count();
         nodes.truncate(count);
         // A source-backed plain suffix belongs to the one borrowed tail.
         while nodes

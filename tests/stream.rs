@@ -80,7 +80,9 @@ impl View {
                     };
                     assert!(content.close_inline_element(start, end));
                 }
-                Change::Preview { .. } | Change::PreviewInlines { .. } | Change::AppendPreviewText { .. } => {}
+                Change::Preview { .. }
+                | Change::PreviewInlines { .. }
+                | Change::AppendPreviewText { .. } => {}
                 change => panic!("unexpected nested change: {change:?}"),
             }
         }
@@ -1277,8 +1279,10 @@ fn an_existing_root_preview_can_refresh_once_when_an_append_crosses_its_budget()
 
     changes.clear();
     parser.append(" further", &mut changes).unwrap();
-    assert!(matches!(changes.last(), Some(Change::AppendPreviewText { span, .. })
-        if parser.source(*span) == " further"));
+    assert!(
+        matches!(changes.last(), Some(Change::AppendPreviewText { span, .. })
+        if parser.source(*span) == " further")
+    );
 }
 
 #[test]
@@ -1318,12 +1322,15 @@ fn large_root_previews_keep_formatted_prefixes_and_one_exact_borrowed_tail() {
         for chunk in ["汉", "字", "🌙", " ", "long tail"] {
             let start = parser.source_text().len();
             parser.append(chunk, &mut changes).unwrap();
-            assert!(matches!(changes.as_slice(),
-                [Change::AppendText { id: base, span: plain },
-                 Change::AppendPreviewText { id: overlay, span: tail }]
-                if *base == id && *overlay == id && plain == tail
-                    && tail.start == start && parser.source(*tail) == chunk
-            ), "{changes:?}");
+            assert!(
+                matches!(changes.as_slice(),
+                    [Change::AppendText { id: base, span: plain },
+                     Change::AppendPreviewText { id: overlay, span: tail }]
+                    if *base == id && *overlay == id && plain == tail
+                        && tail.start == start && parser.source(*tail) == chunk
+                ),
+                "{changes:?}"
+            );
             view.apply(&mut changes);
         }
         assert!(parsed <= 1028 + prefix.len());
@@ -1384,10 +1391,12 @@ fn strict_preview_waits_for_context_after_a_punctuation_adjacent_strong_run() {
             changes.clear();
             if !right_context.is_empty() {
                 parser.append(right_context, &mut changes).unwrap();
-                let preview_bold = changes.iter().any(|change| matches!(change,
-                    Change::PreviewInlines { nodes, .. }
-                    if nodes.iter().any(|node| matches!(node.kind, InlineKind::Strong(_)))
-                ));
+                let preview_bold = changes.iter().any(|change| {
+                    matches!(change,
+                        Change::PreviewInlines { nodes, .. }
+                        if nodes.iter().any(|node| matches!(node.kind, InlineKind::Strong(_)))
+                    )
+                });
                 assert_eq!(preview_bold, right_context == " ");
             }
             let document = parse(parser.source_text(), &options).unwrap();
@@ -1395,7 +1404,9 @@ fn strict_preview_waits_for_context_after_a_punctuation_adjacent_strong_run() {
                 panic!("expected a paragraph");
             };
             assert_eq!(
-                nodes.iter().any(|node| matches!(node.kind, InlineKind::Strong(_))),
+                nodes
+                    .iter()
+                    .any(|node| matches!(node.kind, InlineKind::Strong(_))),
                 right_context != "Pi"
             );
         }
