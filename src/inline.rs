@@ -2448,7 +2448,12 @@ fn append_gfm_text<const MARKSTREAM: bool>(
                 continue;
             }
             let link_tail = if embedded {
-                source[word..word_end]
+                // An embedded URL ends at prose whitespace or Unicode
+                // punctuation. ASCII URL punctuation (`,` `;` `(` `)` `'`)
+                // stays inside the candidate so `.../Foo_(bar)` and
+                // `...?q=a,b` keep their full destination; trailing
+                // punctuation is removed by `autolink_url_end`.
+                source[word..end]
                     .char_indices()
                     .find_map(|(offset, ch)| {
                         (ch.is_ascii_whitespace()
@@ -2456,7 +2461,7 @@ fn append_gfm_text<const MARKSTREAM: bool>(
                             || markstream::unicode_url_separator(ch))
                         .then_some(word + offset)
                     })
-                    .unwrap_or(word_end)
+                    .unwrap_or(end)
             } else if MARKSTREAM {
                 source[word_end..end]
                     .char_indices()
@@ -2916,6 +2921,18 @@ mod tests {
                 "https://example.org/x🧪y",
                 "",
             ),
+            (
+                "名称https://example.com,然后",
+                "名称",
+                "https://example.com,然后",
+                "",
+            ),
+            (
+                "名称https://en.wikipedia.org/wiki/Foo_(bar)",
+                "名称",
+                "https://en.wikipedia.org/wiki/Foo_(bar)",
+                "",
+            ),
         ] {
             let input = span(0, source.len());
             let InlineContent::Parsed(parsed) = parse_content(source, input, &options, &refs, None)
@@ -2995,14 +3012,50 @@ mod tests {
             (
                 "评论：https://example.com,然后",
                 "评论：",
-                "https://example.com",
-                ",然后",
+                "https://example.com,然后",
+                "",
             ),
             (
                 "评论：https://example.com;然后",
                 "评论：",
-                "https://example.com",
-                ";然后",
+                "https://example.com;然后",
+                "",
+            ),
+            (
+                "评论：https://example.com/path?q=a,b",
+                "评论：",
+                "https://example.com/path?q=a,b",
+                "",
+            ),
+            (
+                "评论：https://example.com/a;b",
+                "评论：",
+                "https://example.com/a;b",
+                "",
+            ),
+            (
+                "评论：https://example.com/a;",
+                "评论：",
+                "https://example.com/a;",
+                "",
+            ),
+            (
+                "评论：https://en.wikipedia.org/wiki/Foo_(bar)",
+                "评论：",
+                "https://en.wikipedia.org/wiki/Foo_(bar)",
+                "",
+            ),
+            (
+                "评论：https://example.com/a(b",
+                "评论：",
+                "https://example.com/a(b",
+                "",
+            ),
+            (
+                "评论：https://example.com/it's",
+                "评论：",
+                "https://example.com/it's",
+                "",
             ),
             ("名称https://example.com", "名称", "https://example.com", ""),
         ] {

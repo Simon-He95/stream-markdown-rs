@@ -157,6 +157,43 @@ fn non_ascii_adjacent_autolinks_survive_every_character_boundary() {
 }
 
 #[test]
+fn embedded_autolink_keeps_ascii_url_punctuation_at_every_boundary() {
+    for options in [
+        Options {
+            preview: Preview::Ai,
+            ..Options::default()
+        },
+        Options {
+            preview: Preview::Ai,
+            markstream: true,
+            ..Options::default()
+        },
+    ] {
+        let source = "评论：https://example.com/path?q=a,b
+
+名称https://en.wikipedia.org/wiki/Foo_(bar)
+";
+        let expected = parse(source, &options).unwrap().nodes;
+        for (split, _) in source.char_indices() {
+            let mut parser = Parser::new(options.clone());
+            let mut changes = Vec::new();
+            let mut view = View::default();
+            for chunk in [&source[..split], &source[split..]] {
+                parser.append(chunk, &mut changes).unwrap();
+                view.apply(&mut changes);
+            }
+            parser.finish(&mut changes).unwrap();
+            view.apply(&mut changes);
+            assert_eq!(
+                view.blocks.into_values().collect::<Vec<_>>(),
+                expected,
+                "split {split}"
+            );
+        }
+    }
+}
+
+#[test]
 fn quote_preview_requires_body_and_keeps_its_block_and_leaf_ids() {
     let options = Options {
         preview: Preview::Ai,
