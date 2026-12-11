@@ -2316,7 +2316,7 @@ fn scheme_suffix<const MARKSTREAM: bool, const N: usize>(bytes: &[u8], scheme: &
 // The inline `://` rule reads the preceding ASCII scheme, allowing a link to
 // follow prose in scripts that do not put spaces between adjacent words. The
 // byte before the scheme must not be an ASCII word character so `myhttps://`
-// stays text, while `评论：https://` and `1https://` can link.
+// stays text, while `评论：https://` can link.
 fn embedded_web_url<const MARKSTREAM: bool>(text: &str) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     for pos in memchr::memchr_iter(b':', bytes) {
@@ -2439,7 +2439,7 @@ fn append_gfm_text<const MARKSTREAM: bool>(
             });
         let prefix = if let Some(scheme_len) = scheme_len {
             let link_tail = if embedded {
-                source[word..end]
+                source[word..word_end]
                     .char_indices()
                     .find_map(|(offset, ch)| {
                         (ch.is_ascii_whitespace()
@@ -2447,7 +2447,7 @@ fn append_gfm_text<const MARKSTREAM: bool>(
                             || markstream::unicode_url_separator(ch))
                         .then_some(word + offset)
                     })
-                    .unwrap_or(end)
+                    .unwrap_or(word_end)
             } else if MARKSTREAM {
                 source[word_end..end]
                     .char_indices()
@@ -2981,6 +2981,18 @@ mod tests {
                 "评论已发:",
                 "https://example.com/path?a=b&c=d",
                 "",
+            ),
+            (
+                "评论：https://example.com,然后",
+                "评论：",
+                "https://example.com",
+                ",然后",
+            ),
+            (
+                "评论：https://example.com;然后",
+                "评论：",
+                "https://example.com",
+                ";然后",
             ),
             ("名称https://example.com", "名称", "https://example.com", ""),
         ] {
