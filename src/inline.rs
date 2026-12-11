@@ -2383,14 +2383,13 @@ fn append_gfm_text<const MARKSTREAM: bool>(
     end: usize,
     output: &mut Vec<Inline>,
 ) {
-    let raw = &source[start..end];
-    if !linkify_trigger::<MARKSTREAM>(raw) {
-        push_inline(output, original(start, end));
-        return;
-    }
     let bytes = source.as_bytes();
     let mut cursor = start;
     let mut unlinked = start;
+    // Once an embedded URL has been linked, continue from its end and stop the
+    // next word at Unicode punctuation. Otherwise a paragraph with many links
+    // would rescan the rest of the paragraph for every link.
+    let mut unicode_boundaries = false;
     while cursor < end {
         let mut word = cursor;
         let mut separator_width = 1;
@@ -2400,7 +2399,7 @@ fn append_gfm_text<const MARKSTREAM: bool>(
                 b' ' | b'\n' | b'\r' | b'\t' | b'(' | b'<' | b'>' | b'\'' | b'"' | b',' | b';'
             )
         {
-            if MARKSTREAM && !bytes[cursor].is_ascii() {
+            if !bytes[cursor].is_ascii() && (MARKSTREAM || unicode_boundaries) {
                 let ch = source[cursor..end].chars().next().unwrap();
                 if markstream::unicode_url_separator(ch) {
                     separator_width = ch.len_utf8();
@@ -2438,6 +2437,16 @@ fn append_gfm_text<const MARKSTREAM: bool>(
                 Some(length)
             });
         let prefix = if let Some(scheme_len) = scheme_len {
+            if !MARKSTREAM
+                && scheme_len == 4
+                && word != start
+                && !source[..word]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '*' | '_' | '~' | '('))
+            {
+                continue;
+            }
             let link_tail = if embedded {
                 source[word..word_end]
                     .char_indices()
@@ -2466,6 +2475,7 @@ fn append_gfm_text<const MARKSTREAM: bool>(
             };
             word_end = autolink_url_end(source, word, link_tail);
             cursor = if embedded {
+                unicode_boundaries = true;
                 word_end
             } else {
                 cursor.max(word_end)
@@ -3025,6 +3035,27 @@ mod tests {
                 "{source}"
             );
         }
+        for source in [
+            "评论：www.example.com",
+            "评论：https://a.com。www.example.com",
+            "foo,www.example.com",
+        ] {
+            let input = span(0, source.len());
+            assert!(
+                !parse(source, input, &options, &refs)
+                    .iter()
+                    .any(|node| matches!(&node.kind, InlineKind::Link(link)
+                        if link.destination.as_str(source).starts_with("http://www."))),
+                "{source}"
+            );
+        }
+        let source = "foo www.example.com";
+        let input = span(0, source.len());
+        let nodes = parse(source, input, &options, &refs);
+        let InlineKind::Link(link) = &nodes[1].kind else {
+            panic!("expected a www link: {nodes:?}");
+        };
+        assert_eq!(link.destination.as_str(source), "http://www.example.com");
         let source = "评论：https://one.test。看https://two.test";
         let input = span(0, source.len());
         let InlineContent::Parsed(parsed) = parse_content(source, input, &options, &refs, None)
