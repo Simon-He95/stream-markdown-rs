@@ -2313,6 +2313,35 @@ fn scheme_suffix<const MARKSTREAM: bool, const N: usize>(bytes: &[u8], scheme: &
     })
 }
 
+// The inline `://` rule reads the preceding ASCII scheme, allowing a link to
+// follow prose in scripts that do not put spaces between adjacent words. The
+// byte before the scheme must not be an ASCII word character so `myhttps://`
+// stays text, while `评论：https://` and `1https://` can link.
+fn embedded_web_url<const MARKSTREAM: bool>(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    for pos in memchr::memchr_iter(b':', bytes) {
+        if !bytes[pos + 1..].starts_with(b"//") {
+            continue;
+        }
+        let (offset, length) = if scheme_suffix::<MARKSTREAM, 5>(&bytes[..pos], b"https") {
+            (pos - 5, 8)
+        } else if scheme_suffix::<MARKSTREAM, 4>(&bytes[..pos], b"http") {
+            (pos - 4, 7)
+        } else if !MARKSTREAM && scheme_suffix::<MARKSTREAM, 3>(&bytes[..pos], b"ftp") {
+            (pos - 3, 6)
+        } else {
+            continue;
+        };
+        if !bytes[..offset]
+            .last()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == b'+')
+        {
+            return Some((offset, length));
+        }
+    }
+    None
+}
+
 fn gfm_linkify<const MARKSTREAM: bool>(source: &str, nodes: Vec<Inline>) -> Vec<Inline> {
     let mut nodes = nodes;
     let mut needs_linkification = false;
@@ -2388,6 +2417,7 @@ fn append_gfm_text<const MARKSTREAM: bool>(
             continue;
         }
         let value = &source[word..word_end];
+        let mut embedded = false;
         let scheme_len = ["http://", "https://", "ftp://", "www."]
             .into_iter()
             .find(|scheme| {
@@ -2402,15 +2432,23 @@ fn append_gfm_text<const MARKSTREAM: bool>(
             })
             .map(str::len)
             .or_else(|| {
-                if MARKSTREAM && let Some((offset, length)) = markstream::embedded_web_url(value) {
-                    word += offset;
-                    Some(length)
-                } else {
-                    None
-                }
+                let (offset, length) = embedded_web_url::<MARKSTREAM>(value)?;
+                word += offset;
+                embedded = true;
+                Some(length)
             });
         let prefix = if let Some(scheme_len) = scheme_len {
-            let tail_offset = if MARKSTREAM {
+            let link_tail = if embedded {
+                source[word..end]
+                    .char_indices()
+                    .find_map(|(offset, ch)| {
+                        (ch.is_ascii_whitespace()
+                            || matches!(ch, '<' | '>')
+                            || markstream::unicode_url_separator(ch))
+                        .then_some(word + offset)
+                    })
+                    .unwrap_or(end)
+            } else if MARKSTREAM {
                 source[word_end..end]
                     .char_indices()
                     .find_map(|(offset, ch)| {
@@ -2419,14 +2457,19 @@ fn append_gfm_text<const MARKSTREAM: bool>(
                             || markstream::unicode_url_separator(ch))
                         .then_some(offset)
                     })
+                    .map_or(end, |offset| word_end + offset)
             } else {
                 bytes[word_end..end]
                     .iter()
                     .position(|b| b.is_ascii_whitespace() || matches!(b, b'<' | b'>'))
+                    .map_or(end, |offset| word_end + offset)
             };
-            let link_tail = tail_offset.map_or(end, |offset| word_end + offset);
             word_end = autolink_url_end(source, word, link_tail);
-            cursor = cursor.max(word_end);
+            cursor = if embedded {
+                word_end
+            } else {
+                cursor.max(word_end)
+            };
             let Some(domain) = bytes.get(word + scheme_len..word_end) else {
                 continue;
             };
@@ -2888,11 +2931,14 @@ mod tests {
             if !suffix.is_empty() {
                 assert_eq!(content(source, parsed[2].span), suffix, "{source}");
             }
-            assert_eq!(
-                parse(source, input, &Options::default(), &refs),
-                [original(0, source.len())],
-                "{source}"
-            );
+            if expected.starts_with("www.") {
+                // GFM keeps the `www.` form gated on an ASCII prose boundary.
+                assert_eq!(
+                    parse(source, input, &Options::default(), &refs),
+                    [original(0, source.len())],
+                    "{source}"
+                );
+            }
         }
         let source = "https://example.org/x。https://example.net/y";
         let parsed = parse(source, span(0, source.len()), &options, &refs);
@@ -2911,6 +2957,78 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn gfm_autolinks_follow_non_ascii_prose() {
+        let options = Options::default();
+        let refs = References::default();
+        for (source, prefix, expected, suffix) in [
+            (
+                "评论已发：https://github.com/arcships/dim-electron/issues/58#issuecomment-7607877872",
+                "评论已发：",
+                "https://github.com/arcships/dim-electron/issues/58#issuecomment-7607877872",
+                "",
+            ),
+            (
+                "评论已发：https://example.com。",
+                "评论已发：",
+                "https://example.com",
+                "。",
+            ),
+            (
+                "评论已发:https://example.com/path?a=b&c=d",
+                "评论已发:",
+                "https://example.com/path?a=b&c=d",
+                "",
+            ),
+            ("名称https://example.com", "名称", "https://example.com", ""),
+        ] {
+            let input = span(0, source.len());
+            let InlineContent::Parsed(parsed) = parse_content(source, input, &options, &refs, None)
+            else {
+                panic!("expected link: {source}");
+            };
+            assert_eq!(content(source, parsed[0].span), prefix, "{source}");
+            let InlineKind::Link(link) = &parsed[1].kind else {
+                panic!("expected link: {parsed:?}");
+            };
+            assert_eq!(content(source, parsed[1].span), expected, "{source}");
+            assert_eq!(link.destination.as_str(source), expected, "{source}");
+            assert_eq!(content(source, link.children[0].span), expected, "{source}");
+            assert_eq!(parsed.len(), 2 + usize::from(!suffix.is_empty()));
+            if !suffix.is_empty() {
+                assert_eq!(content(source, parsed[2].span), suffix, "{source}");
+            }
+        }
+        for source in [
+            "myhttps://example.org",
+            "反馈：https://",
+            "反馈：foo@example.org",
+        ] {
+            let input = span(0, source.len());
+            assert_eq!(
+                parse(source, input, &options, &refs),
+                [original(0, source.len())],
+                "{source}"
+            );
+        }
+        let source = "评论：https://one.test。看https://two.test";
+        let input = span(0, source.len());
+        let InlineContent::Parsed(parsed) = parse_content(source, input, &options, &refs, None)
+        else {
+            panic!("expected links: {source}");
+        };
+        let links: Vec<_> = parsed
+            .iter()
+            .filter_map(|node| match &node.kind {
+                InlineKind::Link(link) => Some(link.destination.as_str(source)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, ["https://one.test", "https://two.test"]);
+        assert_eq!(content(source, parsed[0].span), "评论：");
+        assert_eq!(content(source, parsed[2].span), "。看");
     }
 
     #[test]

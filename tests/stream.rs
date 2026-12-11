@@ -122,6 +122,41 @@ fn every_character_boundary_produces_the_same_final_view() {
 }
 
 #[test]
+fn non_ascii_adjacent_autolinks_survive_every_character_boundary() {
+    let options = Options {
+        preview: Preview::Ai,
+        ..Options::default()
+    };
+    let source =
+        "评论已发：https://github.com/arcships/dim-electron/issues/58#issuecomment-7607877872
+
+看 https://example.com/a。和名称https://example.org/指南？详情
+";
+    let expected = parse(source, &options).unwrap().nodes;
+    for (split, _) in source.char_indices() {
+        let mut parser = Parser::new(options.clone());
+        let mut changes = Vec::new();
+        let mut view = View::default();
+        for chunk in [&source[..split], &source[split..]] {
+            parser.append(chunk, &mut changes).unwrap();
+            view.apply(&mut changes);
+        }
+        parser.finish(&mut changes).unwrap();
+        view.apply(&mut changes);
+        assert_eq!(
+            view.blocks.into_values().collect::<Vec<_>>(),
+            expected,
+            "split {split}"
+        );
+        assert_eq!(
+            parser.metrics().scanned_bytes,
+            source.len(),
+            "split {split}"
+        );
+    }
+}
+
+#[test]
 fn quote_preview_requires_body_and_keeps_its_block_and_leaf_ids() {
     let options = Options {
         preview: Preview::Ai,
