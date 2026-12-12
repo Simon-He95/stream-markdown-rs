@@ -506,7 +506,7 @@ fn parse_fragments_inner(
 
     let capacity = fragments.iter().map(|part| part.end - part.start).sum();
     let mut joined = String::with_capacity(capacity);
-    let mut mapping: Vec<Fragment> = Vec::with_capacity(fragments.len());
+    let mut mapping: SmallVec<[Fragment; 4]> = SmallVec::with_capacity(fragments.len());
     for part in fragments
         .iter()
         .copied()

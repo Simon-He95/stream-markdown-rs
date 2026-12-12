@@ -220,6 +220,57 @@ struct FenceProbe {
     prefix: FencePrefix,
 }
 
+enum FenceOpening {
+    Markers,
+    Info(Option<Span>),
+    Invalid,
+}
+
+struct FenceOpeningProbe {
+    start: usize,
+    checked: usize,
+    state: FenceOpening,
+}
+
+impl FenceOpeningProbe {
+    fn update(&mut self, source: &str, end: usize) -> Option<Option<Span>> {
+        let marker = source.as_bytes()[self.start];
+        if matches!(self.state, FenceOpening::Markers) {
+            self.checked += source.as_bytes()[self.checked..end]
+                .iter()
+                .take_while(|&&byte| byte == marker)
+                .count();
+            if self.checked == end {
+                return (end - self.start >= 3).then_some(None);
+            }
+            self.state = if self.checked - self.start >= 3 {
+                FenceOpening::Info(None)
+            } else {
+                FenceOpening::Invalid
+            };
+        }
+        let FenceOpening::Info(info) = &mut self.state else {
+            return None;
+        };
+        let suffix = &source[self.checked..end];
+        if marker == b'`' && memchr::memchr(marker, suffix.as_bytes()).is_some() {
+            self.state = FenceOpening::Invalid;
+            return None;
+        }
+        let leading_trimmed = suffix.trim_start_matches([' ', '\t']);
+        let text = leading_trimmed.trim_end_matches([' ', '\t']);
+        if !text.is_empty() {
+            let start = end - leading_trimmed.len();
+            *info = Some(Span::new(
+                info.map_or(start, |span| span.start),
+                start + text.len(),
+            ));
+        }
+        self.checked = end;
+        Some(*info)
+    }
+}
+
 impl FenceProbe {
     fn update(&mut self, source: &str, end: usize, marker: u8, width: usize) -> bool {
         for byte in source.as_bytes()[self.checked..end].iter().copied() {
@@ -476,6 +527,7 @@ enum Active {
 struct Draft {
     id: BlockId,
     start: usize,
+    inline_start: usize,
     published: usize,
 }
 
@@ -622,6 +674,8 @@ pub(crate) struct Engine {
     preview_state: Option<Box<PreviewState>>,
     custom_closure: Option<Box<custom_closure::State>>,
     fence_probe: Option<FenceProbe>,
+    fence_opening: Option<FenceOpeningProbe>,
+    vmr_blank_end: usize,
     tag_probe: Option<tag::OpeningProbe>,
     promoted_tag: Option<usize>,
     html_progress: details::HtmlProgress,
@@ -661,6 +715,8 @@ impl Engine {
             preview_state: None,
             custom_closure: None,
             fence_probe: None,
+            fence_opening: None,
+            vmr_blank_end: 0,
             tag_probe: None,
             promoted_tag: None,
             html_progress: details::HtmlProgress::Scanning(0),
@@ -893,7 +949,7 @@ impl Engine {
                         && {
                             let tail = &source[self.line_start..self.scan];
                             match byte {
-                                b'#' => atx(tail, self.line_start).is_some(),
+                                b'#' => atx_level(tail).is_some(),
                                 b'*' | b'_' | b'`' => partial_inline_start(tail, false),
                                 b'0'..=b'9' => numeric_text_prefix(tail),
                                 _ => false,
@@ -1000,9 +1056,14 @@ impl Engine {
                 while !source.is_char_boundary(evidence_start) {
                     evidence_start -= 1;
                 }
+                // Earlier unpublished bytes are blank, apart from a possible
+                // delimiter byte that was held back at the end of the last packet.
+                let unchecked = old_end.max(from).min(display_end);
                 if display_end > old_end
-                    && !blank(&source[old_end.max(line)..display_end])
                     && math.parts.is_empty()
+                    && source.as_bytes()[unchecked..display_end]
+                        .iter()
+                        .any(|byte| !matches!(byte, b' ' | b'\t'))
                 {
                     if math.body.start == math.body.end {
                         math.body.start = line;
@@ -1077,7 +1138,18 @@ impl Engine {
         {
             return Ok(false);
         }
-        let Some((_, _, info)) = opening_fence(head, start) else {
+        if self
+            .fence_opening
+            .as_ref()
+            .is_none_or(|probe| probe.start != start)
+        {
+            self.fence_opening = Some(FenceOpeningProbe {
+                start,
+                checked: start,
+                state: FenceOpening::Markers,
+            });
+        }
+        let Some(info) = self.fence_opening.as_mut().unwrap().update(source, end) else {
             if let Some(draft) = self
                 .draft
                 .filter(|draft| self.non_inline_draft == Some(draft.id))
@@ -1096,6 +1168,7 @@ impl Engine {
         self.draft = Some(Draft {
             id,
             start,
+            inline_start: start,
             published: end,
         });
         self.non_inline_draft = Some(id);
@@ -1255,15 +1328,7 @@ impl Engine {
             None => self
                 .draft
                 .filter(|draft| Some(draft.id) != self.non_inline_draft)
-                .map(|draft| {
-                    let mut start = draft.start;
-                    if source.as_bytes()[start] == b'#'
-                        && let Some((_, content)) = atx(&source[start..draft.published], start)
-                    {
-                        start = content.start;
-                    }
-                    (draft.id, Span::new(start, draft.published))
-                }),
+                .map(|draft| (draft.id, Span::new(draft.inline_start, draft.published))),
             _ => None,
         };
         let Some((id, body)) = target else {
@@ -1675,6 +1740,7 @@ impl Engine {
         self.draft = Some(Draft {
             id,
             start,
+            inline_start: start,
             published: end,
         });
         output.update(Change::Replace(Block {
@@ -1768,6 +1834,7 @@ impl Engine {
         self.draft = Some(Draft {
             id,
             start,
+            inline_start: start,
             published: span.end,
         });
         output.done(
@@ -2246,6 +2313,7 @@ impl Engine {
                     self.draft = Some(Draft {
                         id,
                         start,
+                        inline_start: content.start,
                         published: end,
                     });
                     output.open(
@@ -2296,6 +2364,7 @@ impl Engine {
                     let draft = Draft {
                         id,
                         start: text_start,
+                        inline_start: text_start,
                         published: end,
                     };
                     self.draft = Some(draft);
@@ -4792,7 +4861,7 @@ fn numeric_text_prefix(text: &str) -> bool {
         }
 }
 
-fn atx(text: &str, start: usize) -> Option<(u8, Span)> {
+fn atx_level(text: &str) -> Option<u8> {
     let count = text
         .bytes()
         .take(7)
@@ -4801,10 +4870,13 @@ fn atx(text: &str, start: usize) -> Option<(u8, Span)> {
     if !(1..=6).contains(&count) {
         return None;
     }
+    matches!(text.as_bytes().get(count), None | Some(b' ' | b'\t')).then_some(count as u8)
+}
+
+fn atx(text: &str, start: usize) -> Option<(u8, Span)> {
+    let level = atx_level(text)?;
+    let count = usize::from(level);
     let remainder = &text[count..];
-    if !remainder.is_empty() && !remainder.starts_with([' ', '\t']) {
-        return None;
-    }
     let trimmed = remainder.trim_end_matches([' ', '\t']);
     let without_hashes = trimmed.trim_end_matches('#');
     let content = if without_hashes.len() != trimmed.len() && without_hashes.ends_with([' ', '\t'])
@@ -4815,7 +4887,7 @@ fn atx(text: &str, start: usize) -> Option<(u8, Span)> {
     };
     let left = content.trim_start_matches([' ', '\t']);
     let begin = start + count + content.len() - left.len();
-    Some((count as u8, Span::new(begin, begin + left.len())))
+    Some((level, Span::new(begin, begin + left.len())))
 }
 
 fn setext(text: &str) -> Option<u8> {
@@ -5220,6 +5292,41 @@ fn separator_alignments(source: &str, span: Span) -> Option<Vec<Alignment>> {
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[test]
+    fn incremental_fence_info_matches_each_complete_prefix() {
+        for text in [
+            "```` \t中文 \t rust \t",
+            "~~~~ \t中文 `~ \t",
+            "```rust \t ` invalid",
+            "``too short",
+            "~~ too short ~~~",
+            "```` \t",
+        ] {
+            let source = format!("skip {text}");
+            let start = "skip ".len();
+            for chunk in [1, 2, 5, 32] {
+                let mut probe = FenceOpeningProbe {
+                    start,
+                    checked: start,
+                    state: FenceOpening::Markers,
+                };
+                let mut end = start;
+                while end < source.len() {
+                    end = (end + chunk).min(source.len());
+                    while !source.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    assert_eq!(
+                        probe.update(&source, end),
+                        opening_fence(&source[start..end], start).map(|(_, _, info)| info),
+                        "{:?}",
+                        &source[start..end],
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn lexical_prefix_preserves_preview_at_every_character_boundary() {

@@ -1,4 +1,4 @@
-use super::{Active, Engine, Line, Output, admonition, container};
+use super::{Active, Engine, Line, Output, admonition, blank, container};
 use crate::{
     BlockStatus, Change, Span,
     container::{Frame, Kind},
@@ -134,9 +134,11 @@ impl Engine {
         let Some(start) = header_start(source, line) else {
             return false;
         };
-        let head = source[start..line.end].trim_end_matches([' ', '\t']);
+        let head = &source[start..line.end];
         let count = marker_count(head);
-        count >= 3 && count == head.len() && count >= marker_count(&source[frame.start..header_end])
+        count >= 3
+            && blank(&head[count..])
+            && count >= marker_count(&source[frame.start..header_end])
     }
 
     pub(super) fn vmr_leaf_protected(&self) -> bool {
@@ -288,9 +290,17 @@ impl Engine {
         if direct != self.containers.len() {
             return Ok(false);
         }
-        let tail = text.trim_end_matches([' ', '\t']);
-        if !tail.is_empty() && marker_count(tail) == tail.len() {
-            return Ok(true);
+        if text.starts_with(':') {
+            let checked = self.vmr_blank_end.max(start);
+            let mut tail = &source[checked..line.end];
+            // The marker run can extend until its first space or tab.
+            if checked == start || source.as_bytes()[checked - 1] == b':' {
+                tail = &tail[marker_count(tail)..];
+            }
+            if blank(tail) {
+                self.vmr_blank_end = line.end;
+                return Ok(true);
+            }
         }
         self.open_vmr_line(source, line, output)
     }
