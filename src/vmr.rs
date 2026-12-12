@@ -256,6 +256,34 @@ impl Engine {
             return Ok(false);
         };
         let text = &source[start..line.end];
+        let blank_markers = if text.starts_with(':') {
+            let checked = if self.vmr_blank.start == start {
+                self.vmr_blank.end
+            } else {
+                start
+            };
+            let mut tail = &source[checked..line.end];
+            let mut count = if checked == start {
+                0
+            } else {
+                self.vmr_blank_markers
+            };
+            // The marker run can extend until its first space or tab.
+            if checked == start || source.as_bytes()[checked - 1] == b':' {
+                let added = marker_count(tail);
+                count += added;
+                tail = &tail[added..];
+            }
+            if blank(tail) {
+                self.vmr_blank = Span::new(start, line.end);
+                self.vmr_blank_markers = count;
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let direct = self
             .containers
             .iter()
@@ -265,7 +293,12 @@ impl Engine {
             && let Some(frame) = self.containers.get(index).copied()
             && frame.start < self.line_start
         {
-            if self.vmr_closer(source, line, frame) {
+            let header_end = match frame.kind {
+                Kind::Vmr { header_end, .. } | Kind::Admonition { header_end, .. } => header_end,
+                _ => unreachable!(),
+            };
+            if blank_markers >= 3 && blank_markers >= marker_count(&source[frame.start..header_end])
+            {
                 let (Kind::Vmr { preview_closed, .. }
                 | Kind::Admonition {
                     preview_closed,
@@ -290,17 +323,8 @@ impl Engine {
         if direct != self.containers.len() {
             return Ok(false);
         }
-        if text.starts_with(':') {
-            let checked = self.vmr_blank_end.max(start);
-            let mut tail = &source[checked..line.end];
-            // The marker run can extend until its first space or tab.
-            if checked == start || source.as_bytes()[checked - 1] == b':' {
-                tail = &tail[marker_count(tail)..];
-            }
-            if blank(tail) {
-                self.vmr_blank_end = line.end;
-                return Ok(true);
-            }
+        if blank_markers != 0 {
+            return Ok(true);
         }
         self.open_vmr_line(source, line, output)
     }

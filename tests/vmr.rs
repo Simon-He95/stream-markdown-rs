@@ -183,6 +183,29 @@ fn split_opening_marker_stays_pending_until_the_name_arrives() {
 }
 
 #[test]
+fn split_closer_keeps_its_type_through_whitespace_and_can_reopen() {
+    let mut parser = Parser::new(options());
+    let mut changes = Vec::new();
+    parser.append(":::: outer\n:::", &mut changes).unwrap();
+    let [Change::Insert { block, .. }] = changes.as_slice() else {
+        panic!("expected an open container");
+    };
+    let id = block.id;
+    changes.clear();
+    parser.append(":", &mut changes).unwrap();
+    assert!(matches!(changes.as_slice(),
+        [Change::SetStatus { id: closed, status: BlockStatus::Closed, .. }] if *closed == id));
+    changes.clear();
+    for packet in [" ", "\t", "  "] {
+        parser.append(packet, &mut changes).unwrap();
+        assert!(changes.is_empty());
+    }
+    parser.append("inner", &mut changes).unwrap();
+    assert!(matches!(changes.first(),
+        Some(Change::SetStatus { id: reopened, status: BlockStatus::Open, .. }) if *reopened == id));
+}
+
+#[test]
 fn streaming_bare_closer_ends_vmr_even_after_a_list_child() {
     let mut parser = Parser::new(options());
     let mut changes = Vec::new();
