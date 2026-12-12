@@ -26,6 +26,7 @@ pub(crate) enum Kind {
     Quote,
     Admonition {
         header_end: usize,
+        markers: usize,
         kind: AdmonitionKind,
         quoted: bool,
         closed: bool,
@@ -38,6 +39,7 @@ pub(crate) enum Kind {
     },
     Vmr {
         header_end: usize,
+        markers: usize,
         closed: bool,
         preview_closed: bool,
     },

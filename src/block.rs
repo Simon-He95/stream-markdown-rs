@@ -4726,6 +4726,7 @@ fn container_block(frame: Frame, mut status: BlockStatus) -> Block {
             quoted,
             closed,
             preview_closed,
+            ..
         } => {
             if status == BlockStatus::Closed && !(quoted || closed || preview_closed) {
                 status = BlockStatus::Incomplete;
@@ -4752,6 +4753,7 @@ fn container_block(frame: Frame, mut status: BlockStatus) -> Block {
             header_end,
             closed,
             preview_closed,
+            ..
         } => {
             if status == BlockStatus::Closed && !(closed || preview_closed) {
                 status = BlockStatus::Incomplete;

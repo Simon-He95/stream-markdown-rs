@@ -135,6 +135,7 @@ impl Engine {
         self.open_container(
             container::Kind::Admonition {
                 header_end: line.end,
+                markers: 0,
                 kind,
                 quoted: true,
                 closed: false,
