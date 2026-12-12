@@ -158,6 +158,7 @@ impl Engine {
             self.draft = Some(Draft {
                 id,
                 start,
+                inline_start: start,
                 published: line.end,
             });
             self.footnotes.as_mut().unwrap().reference_draft = true;
@@ -180,6 +181,7 @@ impl Engine {
                         self.draft = Some(Draft {
                             id,
                             start,
+                            inline_start: start,
                             published: line.end,
                         });
                         output.open(

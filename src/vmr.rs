@@ -1,4 +1,4 @@
-use super::{Active, Engine, Line, Output, admonition, container};
+use super::{Active, Engine, Line, Output, admonition, blank, container};
 use crate::{
     BlockStatus, Change, Span,
     container::{Frame, Kind},
@@ -100,7 +100,7 @@ fn header_start(source: &str, line: Line) -> Option<usize> {
     (leading.columns < 4).then_some(line.start + leading.bytes)
 }
 
-fn opening(source: &str, line: Line) -> Option<Vmr> {
+fn opening(source: &str, line: Line) -> Option<(Vmr, usize)> {
     let start = header_start(source, line)?;
     let head = &source[start..line.end];
     let count = marker_count(head);
@@ -108,9 +108,12 @@ fn opening(source: &str, line: Line) -> Option<Vmr> {
         return None;
     }
     let name = head[count..].trim_start();
-    (!name.is_empty() && !name.starts_with('{')).then_some(Vmr {
-        header: Span::new(start, line.end),
-    })
+    (!name.is_empty() && !name.starts_with('{')).then_some((
+        Vmr {
+            header: Span::new(start, line.end),
+        },
+        count,
+    ))
 }
 
 impl Engine {
@@ -122,21 +125,21 @@ impl Engine {
         if line.lazy {
             return false;
         }
-        let header_end = match frame.kind {
-            Kind::Vmr { header_end, .. }
+        let markers = match frame.kind {
+            Kind::Vmr { markers, .. }
             | Kind::Admonition {
-                header_end,
+                markers,
                 quoted: false,
                 ..
-            } => header_end,
+            } => markers,
             _ => return false,
         };
         let Some(start) = header_start(source, line) else {
             return false;
         };
-        let head = source[start..line.end].trim_end_matches([' ', '\t']);
+        let head = &source[start..line.end];
         let count = marker_count(head);
-        count >= 3 && count == head.len() && count >= marker_count(&source[frame.start..header_end])
+        count >= markers && blank(&head[count..])
     }
 
     pub(super) fn vmr_leaf_protected(&self) -> bool {
@@ -194,12 +197,13 @@ impl Engine {
             return Ok(false);
         }
         self.restore_vmr_preview(output);
-        let Some(vmr) = opening(source, line) else {
+        let Some((vmr, markers)) = opening(source, line) else {
             return Ok(false);
         };
         let kind = if let Some(kind) = admonition::colon_kind(source, vmr.header) {
             Kind::Admonition {
                 header_end: vmr.header.end,
+                markers,
                 kind,
                 quoted: false,
                 closed: false,
@@ -208,6 +212,7 @@ impl Engine {
         } else {
             Kind::Vmr {
                 header_end: vmr.header.end,
+                markers,
                 closed: false,
                 preview_closed: false,
             }
@@ -253,17 +258,24 @@ impl Engine {
         let Some(start) = header_start(source, line) else {
             return Ok(false);
         };
-        let text = &source[start..line.end];
         let direct = self
             .containers
             .iter()
             .take_while(|frame| frame.kind.is_colon_container())
             .count();
+        if direct == 0 && !self.containers.is_empty() {
+            return Ok(false);
+        }
+        let blank_markers = self.partial_blank_markers(source, start, line.end);
         if let Some(index) = direct.checked_sub(1)
             && let Some(frame) = self.containers.get(index).copied()
             && frame.start < self.line_start
         {
-            if self.vmr_closer(source, line, frame) {
+            let markers = match frame.kind {
+                Kind::Vmr { markers, .. } | Kind::Admonition { markers, .. } => markers,
+                _ => unreachable!(),
+            };
+            if blank_markers >= markers {
                 let (Kind::Vmr { preview_closed, .. }
                 | Kind::Admonition {
                     preview_closed,
@@ -288,11 +300,34 @@ impl Engine {
         if direct != self.containers.len() {
             return Ok(false);
         }
-        let tail = text.trim_end_matches([' ', '\t']);
-        if !tail.is_empty() && marker_count(tail) == tail.len() {
+        if blank_markers != 0 {
             return Ok(true);
         }
         self.open_vmr_line(source, line, output)
+    }
+
+    fn partial_blank_markers(&mut self, source: &str, start: usize, end: usize) -> usize {
+        if source.as_bytes().get(start) != Some(&b':') {
+            return 0;
+        }
+        let (checked, mut count) = if self.vmr_blank.start == start && self.vmr_blank.end > start {
+            if self.vmr_blank_markers == 0 {
+                return 0;
+            }
+            (self.vmr_blank.end, self.vmr_blank_markers)
+        } else {
+            (start, 0)
+        };
+        let mut tail = &source[checked..end];
+        // The marker run can extend until its first space or tab.
+        if checked == start || source.as_bytes()[checked - 1] == b':' {
+            let added = marker_count(tail);
+            count += added;
+            tail = &tail[added..];
+        }
+        self.vmr_blank = Span::new(start, end);
+        self.vmr_blank_markers = if blank(tail) { count } else { 0 };
+        self.vmr_blank_markers
     }
 
     fn restore_vmr_preview(&mut self, output: &mut Output<'_>) {

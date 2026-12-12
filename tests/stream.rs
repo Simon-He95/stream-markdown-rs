@@ -1265,6 +1265,31 @@ fn confirmed_display_math_preserves_inline_markup_in_later_blocks() {
 }
 
 #[test]
+fn display_math_keeps_pending_space_until_a_literal_dollar_is_visible() {
+    let mut parser = Parser::new(Options {
+        math: true,
+        preview: Preview::Ai,
+        ..Options::default()
+    });
+    let mut changes = Vec::new();
+    parser.append("$$x^2", &mut changes).unwrap();
+    let [Change::Insert { block, .. }] = changes.as_slice() else {
+        panic!("expected open math");
+    };
+    let id = block.id;
+    changes.clear();
+
+    parser.append("  ", &mut changes).unwrap();
+    parser.append("\t$", &mut changes).unwrap();
+    assert!(changes.is_empty());
+    parser.append(" ", &mut changes).unwrap();
+    assert!(
+        matches!(changes.as_slice(), [Change::AppendText { id: updated, span }]
+        if *updated == id && parser.source(*span) == "  \t$ ")
+    );
+}
+
+#[test]
 fn display_math_handles_a_closing_marker_split_without_newline() {
     let options = Options {
         math: true,
