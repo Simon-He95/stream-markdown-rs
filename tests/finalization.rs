@@ -1159,6 +1159,10 @@ fn incremental_preview_matches_each_fresh_prefix() {
         "[a](one) [b](two) \t[x](<a b> \"title\")",
         "plain [a](url)\r\n\r\n| **A** | B |\r\n|:-|-:|\r\n| a | b |",
         "before [link](<bad\nnext",
+        "[![a](u)]\n",
+        "see [![a](u)]\r\n",
+        "[a](foo\n",
+        "x $[home](a=b",
     ] {
         let mut streaming = Parser::new(options.clone());
         let mut view = View::default();

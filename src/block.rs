@@ -1272,7 +1272,25 @@ impl Engine {
         Ok(true)
     }
 
-    fn preview_container_paragraph(&mut self, source: &str, output: &mut Output<'_>) -> bool {
+    fn inline_preview_current(
+        &self,
+        source: &str,
+        appended_bytes: usize,
+        id: BlockId,
+        end: usize,
+    ) -> bool {
+        // A line ending leaves the published span unchanged, but rules out
+        // the pending outer destination of a bracketed image.
+        self.inline_preview == Some((id, end))
+            && !(end == source.len() - appended_bytes && source[..end].ends_with(")]"))
+    }
+
+    fn preview_container_paragraph(
+        &mut self,
+        source: &str,
+        appended_bytes: usize,
+        output: &mut Output<'_>,
+    ) -> bool {
         let Some(Active::Paragraph(paragraph)) = &self.active else {
             return false;
         };
@@ -1282,7 +1300,7 @@ impl Engine {
         let id = paragraph.id;
         let continuation = self.provisional_continuation(source);
         let end = continuation.map_or(paragraph.span.end, |span| span.end);
-        if self.inline_preview == Some((id, end)) {
+        if self.inline_preview_current(source, appended_bytes, id, end) {
             return true;
         }
         let body_end = continuation.map_or(paragraph.span.end, |_| paragraph.next);
@@ -1393,7 +1411,9 @@ impl Engine {
     }
 
     fn preview_inline(&mut self, source: &str, appended_bytes: usize, output: &mut Output<'_>) {
-        if self.options.markstream && self.preview_container_paragraph(source, output) {
+        if self.options.markstream
+            && self.preview_container_paragraph(source, appended_bytes, output)
+        {
             self.capped_inline_preview = None;
             return;
         }
@@ -1417,7 +1437,9 @@ impl Engine {
             self.capped_inline_preview = None;
             return;
         };
-        if self.preview == Some(id) || self.inline_preview == Some((id, body.end)) {
+        if self.preview == Some(id)
+            || self.inline_preview_current(source, appended_bytes, id, body.end)
+        {
             return;
         }
         let size = body.end - body.start;
@@ -1461,9 +1483,12 @@ impl Engine {
             if !self.options.custom_tags.is_empty() {
                 nodes = custom_inline::group(source, nodes, body.end, &self.options, true);
             }
+            // Later URL characters can supply evidence for an earlier math opener.
+            let can_extend = can_extend
+                && !(self.options.math && memchr::memchr2(b'$', b'\\', tail.as_bytes()).is_some());
             // Keep the visible label stable while a plain URL grows. Markstream
             // consumers also use the partial destination on each append.
-            if can_extend
+            if !self.options.markstream
                 && let Some(crate::Inline {
                     span,
                     kind: crate::InlineKind::LinkPreview(link),
@@ -1475,7 +1500,7 @@ impl Engine {
             {
                 span.end = destination.start;
                 destination.end = destination.start;
-                self.preview_tail = Some(PreviewTail::Destination);
+                self.preview_tail = can_extend.then_some(PreviewTail::Destination);
             } else if can_extend {
                 use crate::{Inline, InlineKind};
                 let explicit = |node: &Inline| {
