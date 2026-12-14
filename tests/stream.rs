@@ -1816,6 +1816,35 @@ fn an_incomplete_table_row_is_previewed_then_committed_once() {
 }
 
 #[test]
+fn ai_preview_keeps_literal_asterisks_in_completed_table_cells() {
+    let mut parser = Parser::new(Options {
+        preview: Preview::Ai,
+        ..Options::default()
+    });
+    let mut changes = Vec::new();
+    parser
+        .append("|a|b|c|\n|---|---|---|\n", &mut changes)
+        .unwrap();
+    changes.clear();
+    parser.append("|x*|**literal|**open", &mut changes).unwrap();
+    let [
+        Change::Preview {
+            hint: Some(PreviewHint::TableRow(cells)),
+            ..
+        },
+    ] = changes.as_slice()
+    else {
+        panic!("expected a provisional row");
+    };
+    for (cell, expected) in cells.iter().zip(["x*", "**literal"]) {
+        assert!(matches!(cell, InlineContent::Parsed(nodes)
+            if matches!(nodes.as_slice(), [Inline { kind: InlineKind::Text(text), .. }] if text.as_str(parser.source_text()) == expected)));
+    }
+    assert!(matches!(&cells[2], InlineContent::Parsed(nodes)
+        if matches!(nodes[0].kind, InlineKind::Strong(_))));
+}
+
+#[test]
 fn markstream_previews_inline_code_in_an_incomplete_table_row() {
     let mut parser = Parser::new(Options {
         markstream: true,
