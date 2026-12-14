@@ -1667,6 +1667,45 @@ fn a_fence_releases_a_partial_line_when_it_cannot_close_the_block() {
 }
 
 #[test]
+fn ai_preview_keeps_asterisk_styles_stable_across_split_delimiters() {
+    for markstream in [false, true] {
+        for marker in ["*", "**", "***"] {
+            let mut parser = Parser::new(Options {
+                preview: Preview::Ai,
+                markstream,
+                ..Options::default()
+            });
+            let mut changes = Vec::new();
+            parser.append("a ", &mut changes).unwrap();
+            for ch in format!("{marker}x{marker}").chars() {
+                changes.clear();
+                parser.append(&ch.to_string(), &mut changes).unwrap();
+                let Some(Change::PreviewInlines { nodes, .. }) = changes.last() else {
+                    panic!("missing preview for {}", parser.source_text());
+                };
+                if !parser.source_text().contains('x') {
+                    assert_eq!(nodes.len(), 1);
+                    assert_eq!(parser.source(nodes[0].span), "a ");
+                    continue;
+                }
+                let body = match (marker, &nodes[1].kind) {
+                    ("*", InlineKind::Emphasis(body)) | ("**", InlineKind::Strong(body)) => body,
+                    ("***", InlineKind::Emphasis(outer)) => {
+                        let InlineKind::Strong(body) = &outer[0].kind else {
+                            panic!("expected nested strong for {}", parser.source_text());
+                        };
+                        body
+                    }
+                    _ => panic!("unexpected preview for {}: {nodes:?}", parser.source_text()),
+                };
+                assert_eq!(body.len(), 1);
+                assert_eq!(parser.source(body[0].span), "x");
+            }
+        }
+    }
+}
+
+#[test]
 fn standard_ai_preview_shows_a_disambiguated_first_inline_before_newline() {
     for syntax in [Syntax::CommonMark, Syntax::Gfm] {
         for marker in ["**", "__", "`"] {
@@ -1774,6 +1813,35 @@ fn an_incomplete_table_row_is_previewed_then_committed_once() {
     parser.append("2 |\n", &mut changes).unwrap();
     assert!(matches!(changes.as_slice(),
         [Change::Preview { id: cleared, hint: None }, Change::AddRow { id: committed, .. }] if *cleared == id && *committed == id));
+}
+
+#[test]
+fn ai_preview_keeps_literal_asterisks_in_completed_table_cells() {
+    let mut parser = Parser::new(Options {
+        preview: Preview::Ai,
+        ..Options::default()
+    });
+    let mut changes = Vec::new();
+    parser
+        .append("|a|b|c|\n|---|---|---|\n", &mut changes)
+        .unwrap();
+    changes.clear();
+    parser.append("|x*|**literal|**open", &mut changes).unwrap();
+    let [
+        Change::Preview {
+            hint: Some(PreviewHint::TableRow(cells)),
+            ..
+        },
+    ] = changes.as_slice()
+    else {
+        panic!("expected a provisional row");
+    };
+    for (cell, expected) in cells.iter().zip(["x*", "**literal"]) {
+        assert!(matches!(cell, InlineContent::Parsed(nodes)
+            if matches!(nodes.as_slice(), [Inline { kind: InlineKind::Text(text), .. }] if text.as_str(parser.source_text()) == expected)));
+    }
+    assert!(matches!(&cells[2], InlineContent::Parsed(nodes)
+        if matches!(nodes[0].kind, InlineKind::Strong(_))));
 }
 
 #[test]

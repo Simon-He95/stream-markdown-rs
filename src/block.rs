@@ -2292,7 +2292,16 @@ impl Engine {
                     return InlineContent::Plain(cell);
                 }
                 let parts = table_cell_parts(source, cell);
-                let mut nodes = if parts.is_empty() {
+                let mut nodes = if !self.options.markstream
+                    && source[cell.end..span.end].trim_start().starts_with('|')
+                {
+                    let fragments = if parts.is_empty() {
+                        std::slice::from_ref(&cell)
+                    } else {
+                        &parts
+                    };
+                    inline::parse_fragments(source, fragments, &self.options, &self.refs, None)
+                } else if parts.is_empty() {
                     inline::parse_preview(source, cell, &self.options, &self.refs)
                 } else {
                     inline::parse_fragments_preview(source, &parts, &self.options, &self.refs)

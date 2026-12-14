@@ -785,7 +785,10 @@ fn parse_inner(
         InlineContent::Parsed(nodes) => nodes,
         InlineContent::Fragments(_) => unreachable!(),
     };
-    if options.markstream && preview.is_some() {
+    if preview.is_some()
+        && (options.markstream
+            || !options.require_closing_strong && content(source, input).ends_with('*'))
+    {
         markstream::strip_preview_tail(source, &mut nodes, options.math);
     }
     if options.markstream {
@@ -1149,7 +1152,7 @@ fn parse_scanned<S: Storage, const MATH: bool, const MARKSTREAM: bool>(
                                 child_start,
                                 &mut payloads,
                                 linkify_image,
-                                preview && !bracket.image,
+                                MARKSTREAM && preview && !bracket.image,
                                 options.require_closing_strong,
                             )
                         };
@@ -1618,16 +1621,16 @@ fn finish_tokens<S: Storage, const MARKSTREAM: bool>(
                             .min(2)
                     };
                     // The rest of a closing run can arrive in a later chunk.
-                    let open_used = if MARKSTREAM
-                        && preview
+                    let width = open_span.end - open_span.start;
+                    let open_used = if preview
                         && !require_closing_strong
                         && close.marker == b'*'
-                        && used == 1
-                        && open_span.end - open_span.start == 2
-                        && close_span.end - close_span.start == 1
+                        && width <= 3
+                        && close_span.end - close_span.start < width
                         && tokens[i].next == usize::MAX
+                        && close_span.end == source.len()
                     {
-                        2
+                        width
                     } else {
                         used
                     };
@@ -1644,7 +1647,11 @@ fn finish_tokens<S: Storage, const MARKSTREAM: bool>(
                         children
                     };
 
-                    let kind = delimiter_kind(close.marker, open_used, children);
+                    let kind = if open_used == 3 && close.marker == b'*' {
+                        triple_preview(open_span.start, close_span.end, children)
+                    } else {
+                        delimiter_kind(close.marker, open_used, children)
+                    };
                     tokens[opener].span.end -= open_used;
                     tokens[i].span.start += used;
                     tokens[opener].next = tokens.len();
@@ -1668,7 +1675,7 @@ fn finish_tokens<S: Storage, const MARKSTREAM: bool>(
             }
         }
 
-        if MARKSTREAM && preview {
+        if preview && (MARKSTREAM || !require_closing_strong) {
             preview_openers::<S>(tokens, payloads, &openers, require_closing_strong);
         }
         let mut cursor = start;
@@ -1731,10 +1738,7 @@ fn preview_openers<S: Storage>(
             continue;
         }
         let kind = if width == 3 {
-            InlineKind::Strong(vec![Inline {
-                span: span(opener.span.start + 2, end),
-                kind: InlineKind::Emphasis(children),
-            }])
+            triple_preview(opener.span.start, end, children)
         } else {
             delimiter_kind(b'*', width, children)
         };
@@ -1744,6 +1748,13 @@ fn preview_openers<S: Storage>(
         tokens[index].next = tokens.len();
         tokens.push(group);
     }
+}
+
+fn triple_preview(start: usize, end: usize, children: Vec<Inline>) -> InlineKind {
+    InlineKind::Emphasis(vec![Inline {
+        span: span(start + 1, end),
+        kind: InlineKind::Strong(children),
+    }])
 }
 
 fn delimiter_kind(marker: u8, width: usize, children: Vec<Inline>) -> InlineKind {
@@ -3859,7 +3870,19 @@ mod tests {
         let final_nodes = parse(source, span(0, source.len()), &options, &refs);
         assert_eq!(final_nodes, [original(0, source.len())]);
         let ordinary = parse_preview(source, span(0, source.len()), &Options::default(), &refs);
-        assert_eq!(ordinary, final_nodes);
+        assert!(matches!(ordinary[0].kind, InlineKind::Strong(_)));
+    }
+
+    #[test]
+    fn standard_preview_keeps_unmatched_asterisks_in_closed_link_labels() {
+        let options = Options::default();
+        let refs = References::default();
+        let source = "see [**literal](url)";
+        let input = span(0, source.len());
+        assert_eq!(
+            parse_preview(source, input, &options, &refs),
+            parse(source, input, &options, &refs)
+        );
     }
 
     #[test]
