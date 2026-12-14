@@ -1266,3 +1266,51 @@ fn registered_namespaced_tags_take_precedence_over_autolinks() {
         InlineKind::Link(_)
     ));
 }
+
+#[test]
+fn comparison_followed_by_assignment_does_not_hide_prose() {
+    for markstream in [false, true] {
+        let options = Options {
+            preview: Preview::Ai,
+            markstream,
+            ..Options::default()
+        };
+        for source in ["if x<y and z=1", "score<limit when mode=fast"] {
+            let mut parser = Parser::new(options.clone());
+            let mut changes = Vec::new();
+            let mut view = View::default();
+            for ch in source.chars() {
+                parser.append(&ch.to_string(), &mut changes).unwrap();
+                view.apply(&mut changes);
+                let prefix = parser.source_text();
+                if prefix.contains('=')
+                    && let Some(nodes) = view.previews.values().next()
+                {
+                    assert_eq!(visible_text(prefix, nodes), prefix, "{prefix:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn escaped_thinking_stays_text_even_when_registered() {
+    let source = r"\<thinking>asdsa\</thinking>";
+    for markstream in [false, true] {
+        let options = Options {
+            preview: Preview::Ai,
+            markstream,
+            custom_tags: vec!["thinking".into()],
+            ..Options::default()
+        };
+        let (blocks, view) = final_view(source, &options);
+        view.assert_no_previews();
+        let nodes = nodes_of(&blocks[0]);
+        assert!(
+            nodes
+                .iter()
+                .all(|node| matches!(node.kind, InlineKind::Text(_)))
+        );
+        assert_eq!(visible_text(source, nodes), "<thinking>asdsa</thinking>");
+    }
+}

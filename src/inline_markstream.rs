@@ -672,7 +672,10 @@ pub(super) fn pending_html_tail<const MARKSTREAM: bool>(
     if rest.is_empty() {
         return MARKSTREAM && (separated || configured_html_prefix(name, custom));
     }
-    let mut pending = MARKSTREAM && (separated || configured_html(name, custom));
+    if !separated && !configured_html(name, custom) {
+        return false;
+    }
+    let mut pending = MARKSTREAM;
     if closing {
         return pending && tag_space(rest).is_empty();
     }
