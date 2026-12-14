@@ -399,6 +399,11 @@ function projectDraftBadge(children, source, context, withheldHtml, standalone) 
   const line = source.slice(lineStart + 1).replace(/^ {0,3}/u, '')
   const previous = children.at(-2)
   const hasBadge = node => node?.type === 'link' && !node.loading && node.children.some(child => child.type === 'image')
+  if (tail?.type === 'link' && tail.loading && !tail.href && tail.children[0]?.type === 'image'
+    && previous?.raw === '\n' && hasBadge(children.at(-3)) && line.startsWith('[![') && line.endsWith(')]')) {
+    children.push(textNode(']'))
+    return
+  }
   if (tail?.type !== 'text' || tail.raw !== tail.content)
     return
   if (hasBadge(previous) && tail.raw === `\n${line}`) {
@@ -407,10 +412,6 @@ function projectDraftBadge(children, source, context, withheldHtml, standalone) 
       tail.content = tail.raw = '\n'
       children.push(pendingBadgeLink({ type: 'image', src: '', alt: alt[1], title: null, raw: line.slice(1), loading: true }))
     }
-  }
-  else if (tail.raw === ']' && previous?.type === 'image' && !previous.loading && line.startsWith('[![') && line.endsWith(')]')
-    && children.at(-3)?.type === 'text' && children.at(-3).raw === '\n[' && hasBadge(children.at(-4))) {
-    children.splice(-3, 2, textNode('\n', false), pendingBadgeLink(previous))
   }
 }
 

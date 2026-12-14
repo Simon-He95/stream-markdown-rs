@@ -929,3 +929,388 @@ fn finalization_is_idempotent_and_rejects_later_appends() {
         Err(stream_markdown_rs::ParseError::Finished)
     );
 }
+
+#[test]
+fn ai_links_show_only_the_label_through_destination_and_title() {
+    for (prefix, target) in [
+        ("参见 ", "https://example.org/a_(b)"),
+        ("", "<a b> \"说明\""),
+        ("", "/docs"),
+    ] {
+        let options = Options {
+            preview: Preview::Ai,
+            ..Options::default()
+        };
+        let mut parser = Parser::new(options.clone());
+        let mut view = View::default();
+        let mut changes = Vec::new();
+        parser
+            .append(&format!("{prefix}[文档]"), &mut changes)
+            .unwrap();
+        view.apply(&mut changes);
+        for ch in format!("({target}").chars() {
+            parser.append(&ch.to_string(), &mut changes).unwrap();
+            view.apply(&mut changes);
+            let source = parser.source_text();
+            let nodes = view
+                .previews
+                .values()
+                .next()
+                .unwrap_or_else(|| panic!("{source}"));
+            assert_eq!(preview_kinds(nodes), ["link preview"], "{source}");
+            assert_eq!(visible_text(source, nodes), format!("{prefix}文档"));
+        }
+        parser.append(")", &mut changes).unwrap();
+        view.apply(&mut changes);
+        let nodes = view.previews.values().next().unwrap();
+        assert!(matches!(nodes.last().unwrap().kind, InlineKind::Link(_)));
+        parser.finish(&mut changes).unwrap();
+        view.apply(&mut changes);
+        view.assert_no_previews();
+        assert_eq!(
+            view.blocks.into_values().collect::<Vec<_>>(),
+            parse(parser.source_text(), &options).unwrap().nodes
+        );
+    }
+}
+
+#[test]
+fn opted_in_header_stays_a_table_across_separator_chunks() {
+    let options = Options {
+        preview: Preview::Ai,
+        preview_table_header: true,
+        ..Options::default()
+    };
+    let header = "| **名称** | 数值 |";
+    for separator in ["|:---|---:|", "  | :--- | ---: |", ":---|---:"] {
+        for split in 0..=separator.len() {
+            let mut parser = Parser::new(options.clone());
+            let mut view = View::default();
+            let mut changes = Vec::new();
+            for ch in header.chars() {
+                parser.append(&ch.to_string(), &mut changes).unwrap();
+                assert!(changes.is_empty(), "premature paragraph: {changes:?}");
+            }
+            parser
+                .append(&format!("\n{}", &separator[..split]), &mut changes)
+                .unwrap();
+            view.apply(&mut changes);
+            let id = *view.blocks.keys().next().unwrap();
+            for index in split..=separator.len() {
+                if index > split {
+                    parser
+                        .append(&separator[index - 1..index], &mut changes)
+                        .unwrap();
+                    view.apply(&mut changes);
+                }
+                let Some(PreviewHint::Table { table, .. }) = view.hints.get(&id) else {
+                    panic!("lost table at {:?}", parser.source_text());
+                };
+                assert!(
+                    matches!(&table.header()[0], InlineContent::Parsed(nodes) if matches!(nodes[0].kind, InlineKind::Strong(_)))
+                );
+            }
+            parser.append("\n", &mut changes).unwrap();
+            assert!(matches!(changes.as_slice(), [Change::Replace(block)] if block.id == id));
+            view.apply(&mut changes);
+            assert!(matches!(view.blocks[&id].data, BlockData::Table(_)));
+            parser.finish(&mut changes).unwrap();
+            view.apply(&mut changes);
+            view.assert_no_previews();
+            assert_eq!(
+                view.blocks.into_values().collect::<Vec<_>>(),
+                parse(parser.source_text(), &options).unwrap().nodes
+            );
+        }
+    }
+}
+
+#[test]
+fn image_link_previews_survive_the_outer_bracket_and_split_titles() {
+    let mut parser = Parser::new(Options {
+        preview: Preview::Ai,
+        ..Options::default()
+    });
+    let mut changes = Vec::new();
+    let mut view = View::default();
+    for chunk in [
+        "[![图](",
+        "<a",
+        " b>",
+        " \"标题",
+        "\")",
+        "]",
+        "(",
+        "/doc",
+        " (标题)",
+    ] {
+        parser.append(chunk, &mut changes).unwrap();
+        view.apply(&mut changes);
+        let nodes = view.previews.values().next().unwrap();
+        assert!(
+            matches!(nodes.as_slice(), [Inline { kind: InlineKind::LinkPreview(link), .. }]
+            if matches!(link.children[0].kind, InlineKind::Image(_) | InlineKind::ImagePreview(_))),
+            "{chunk:?}: {nodes:?}"
+        );
+    }
+    parser.append(")", &mut changes).unwrap();
+    view.apply(&mut changes);
+    let nodes = view.previews.values().next().unwrap();
+    assert!(
+        matches!(&nodes[0].kind, InlineKind::Link(link) if matches!(link.children[0].kind, InlineKind::Image(_)))
+    );
+}
+
+#[test]
+fn a_space_after_an_image_label_rules_out_an_outer_inline_link() {
+    let mut parser = Parser::new(Options {
+        preview: Preview::Ai,
+        ..Options::default()
+    });
+    let mut view = View::default();
+    let mut changes = Vec::new();
+    for chunk in ["[![alt](/image)]", " "] {
+        parser.append(chunk, &mut changes).unwrap();
+        view.apply(&mut changes);
+    }
+    let nodes = view.previews.values().next().unwrap();
+    assert!(preview_kinds(nodes).is_empty());
+    assert!(has_image(nodes));
+}
+
+#[test]
+fn rejected_ai_previews_settle_as_ordinary_markdown() {
+    let options = Options {
+        preview: Preview::Ai,
+        preview_table_header: true,
+        math: true,
+        ..Options::default()
+    };
+    for source in [
+        "看 [文档](https://example.org",
+        "[文档](url invalid)",
+        r"看 [文档]\(url)",
+        "![图](<a b> \"标题",
+        "看 $$x$",
+        "看 `[u](url)",
+        "| ordinary text",
+        "| A | B |\r\n|:no",
+        "| A | B |\n|-|-|-|",
+        "| A | B |\n---",
+    ] {
+        let (actual, view) = final_view(source, &options);
+        view.assert_no_previews();
+        assert_eq!(actual, parse(source, &options).unwrap().nodes, "{source}");
+    }
+}
+
+#[test]
+fn plain_text_after_a_link_extends_the_overlay_without_relexing() {
+    let options = Options {
+        preview: Preview::Ai,
+        ..Options::default()
+    };
+    let mut parser = Parser::new(options.clone());
+    let mut view = View::default();
+    let mut changes = Vec::new();
+    parser
+        .append("[home](https://example.org) h", &mut changes)
+        .unwrap();
+    view.apply(&mut changes);
+    let parsed = parser.metrics().preview_inline_bytes;
+    for chunk in ["ello", "  ", "see ", "中文 ", "www"] {
+        parser.append(chunk, &mut changes).unwrap();
+        view.apply(&mut changes);
+        let source = parser.source_text();
+        let nodes = view.previews.values().next().unwrap();
+        assert_eq!(
+            visible_text(source, nodes),
+            source
+                .trim_end()
+                .replace("[home](https://example.org)", "home")
+        );
+        assert_eq!(parser.metrics().preview_inline_bytes, parsed);
+    }
+    parser.append(".example.org", &mut changes).unwrap();
+    view.apply(&mut changes);
+    let nodes = view.previews.values().next().unwrap();
+    assert!(matches!(nodes.last().unwrap().kind, InlineKind::Link(_)));
+    parser.finish(&mut changes).unwrap();
+    view.apply(&mut changes);
+    view.assert_no_previews();
+    assert_eq!(
+        view.blocks.into_values().collect::<Vec<_>>(),
+        parse(parser.source_text(), &options).unwrap().nodes
+    );
+}
+
+#[test]
+fn incremental_preview_matches_each_fresh_prefix() {
+    let options = Options {
+        preview: Preview::Ai,
+        math: true,
+        preview_table_header: true,
+        ..Options::default()
+    };
+    for source in [
+        "[home](https://example.org/?a=1&b=网页) hello  中文 **bold**",
+        "[home](/uri) see www.example.org or a@b.com",
+        "plain text with a long second packet\r\n\r\n[x](a_(b))",
+        "[a](one) [b](two) \t[x](<a b> \"title\")",
+        "plain [a](url)\r\n\r\n| **A** | B |\r\n|:-|-:|\r\n| a | b |",
+        "before [link](<bad\nnext",
+        "[![a](u)]\n",
+        "see [![a](u)]\r\n",
+        "[a](foo\n",
+        "x $[home](a=b",
+        "[ok](/doc) abc <span title='word [x](url) > more'>body</span>",
+        "[ok](/doc) tail <!-- hidden [x](url) --> text",
+        "[ok](/doc) tail <![CDATA[ hidden [x](url) ]]> text",
+        "a<b && c>d [link](/x) and `<span title='literal'>`",
+    ] {
+        let mut streaming = Parser::new(options.clone());
+        let mut view = View::default();
+        let mut changes = Vec::new();
+        for (i, ch) in source.char_indices() {
+            let end = i + ch.len_utf8();
+            streaming.append(&source[i..end], &mut changes).unwrap();
+            view.apply(&mut changes);
+            let mut fresh = Parser::new(options.clone());
+            fresh.append(&source[..end], &mut changes).unwrap();
+            let mut expected = View::default();
+            expected.apply(&mut changes);
+            assert_eq!(view.previews, expected.previews, "{:?}", &source[..end]);
+            assert_eq!(view.hints, expected.hints, "{:?}", &source[..end]);
+        }
+    }
+}
+
+#[test]
+fn unfinished_inline_markup_keeps_its_payload_out_of_markdown_previews() {
+    for markstream in [false, true] {
+        let options = Options {
+            preview: Preview::Ai,
+            math: true,
+            markstream,
+            custom_tags: vec!["ns:tool".into()],
+            ..Options::default()
+        };
+        for tag in [
+            r#"<span data-x="a > [bad](url)" title='$x$ `code`'>"#,
+            r#"<ns:tool :input='{"text":"[bad](url) >"}'/>"#,
+            "<a href=https://example.org>",
+            "<!-- [bad](url) > ![image](pic) -->",
+            "<![CDATA[ [bad](url) > $x$ ]]>",
+            "<?xml data='> [bad](url)'?>",
+            "<!DOCTYPE widget [bad](url)>",
+        ] {
+            let mut parser = Parser::new(options.clone());
+            let mut view = View::default();
+            let mut changes = Vec::new();
+            parser.append("前文 ", &mut changes).unwrap();
+            view.apply(&mut changes);
+            for ch in tag.chars() {
+                parser.append(&ch.to_string(), &mut changes).unwrap();
+                view.apply(&mut changes);
+                for node in view.previews.values().flatten() {
+                    assert!(
+                        matches!(
+                            node.kind,
+                            InlineKind::Text(_) | InlineKind::Html | InlineKind::CustomTag(_)
+                        ),
+                        "{markstream} {:?} {node:?}",
+                        parser.source_text()
+                    );
+                }
+            }
+            parser.append(" [real](/docs)", &mut changes).unwrap();
+            view.apply(&mut changes);
+            let nodes = view.previews.values().next().unwrap();
+            assert!(matches!(&nodes.last().unwrap().kind, InlineKind::Link(link)
+                if link.destination.as_str(parser.source_text()) == "/docs"));
+            parser.finish(&mut changes).unwrap();
+            view.apply(&mut changes);
+            view.assert_no_previews();
+            assert_eq!(
+                view.blocks.into_values().collect::<Vec<_>>(),
+                parse(parser.source_text(), &options).unwrap().nodes
+            );
+        }
+    }
+}
+
+#[test]
+fn registered_namespaced_tags_take_precedence_over_autolinks() {
+    let source = "前文 <ns:tool/><ns:tool>正文</ns:tool> <https://example.org>";
+    let options = Options {
+        preview: Preview::Ai,
+        custom_tags: vec!["ns:tool".into()],
+        ..Options::default()
+    };
+    let (blocks, view) = final_view(source, &options);
+    view.assert_no_previews();
+    assert_eq!(blocks, parse(source, &options).unwrap().nodes);
+    let nodes = nodes_of(&blocks[0]);
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|node| matches!(&node.kind, InlineKind::CustomTag(tag)
+        if tag.status == BlockStatus::Closed && tag.tag.tag_name(source) == "ns:tool"))
+            .count(),
+        2
+    );
+    assert!(matches!(nodes.last().unwrap().kind, InlineKind::Link(_)));
+    let ordinary = parse(source, &Options::default()).unwrap();
+    assert!(matches!(
+        nodes_of(&ordinary.nodes[0])[1].kind,
+        InlineKind::Link(_)
+    ));
+}
+
+#[test]
+fn comparison_followed_by_assignment_does_not_hide_prose() {
+    for markstream in [false, true] {
+        let options = Options {
+            preview: Preview::Ai,
+            markstream,
+            ..Options::default()
+        };
+        for source in ["if x<y and z=1", "score<limit when mode=fast"] {
+            let mut parser = Parser::new(options.clone());
+            let mut changes = Vec::new();
+            let mut view = View::default();
+            for ch in source.chars() {
+                parser.append(&ch.to_string(), &mut changes).unwrap();
+                view.apply(&mut changes);
+                let prefix = parser.source_text();
+                if prefix.contains('=')
+                    && let Some(nodes) = view.previews.values().next()
+                {
+                    assert_eq!(visible_text(prefix, nodes), prefix, "{prefix:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn escaped_thinking_stays_text_even_when_registered() {
+    let source = r"\<thinking>asdsa\</thinking>";
+    for markstream in [false, true] {
+        let options = Options {
+            preview: Preview::Ai,
+            markstream,
+            custom_tags: vec!["thinking".into()],
+            ..Options::default()
+        };
+        let (blocks, view) = final_view(source, &options);
+        view.assert_no_previews();
+        let nodes = nodes_of(&blocks[0]);
+        assert!(
+            nodes
+                .iter()
+                .all(|node| matches!(node.kind, InlineKind::Text(_)))
+        );
+        assert_eq!(visible_text(source, nodes), "<thinking>asdsa</thinking>");
+    }
+}

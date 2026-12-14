@@ -305,6 +305,7 @@ struct Table {
 
 #[derive(Clone, Copy)]
 enum SeparatorStage {
+    Initial,
     Start,
     LeadingColon,
     Dashes,
@@ -319,23 +320,35 @@ struct SeparatorProbe {
     alignments: Vec<Alignment>,
     completed: usize,
     saw_dash: bool,
+    delimited: bool,
+    plain_header: bool,
     stage: SeparatorStage,
 }
 
 impl SeparatorProbe {
-    fn new(source: &str, start: usize, header: Span) -> Self {
-        let columns = if source[Range::from(header)].contains('|') {
-            cell_spans(source, header).count()
-        } else {
-            0
-        };
+    fn new(source: &str, start: usize, header: Span, markstream: bool) -> Self {
+        let header = trim_span(source, header);
+        let text = &source[Range::from(header)];
+        let mut delimited = text.starts_with('|') && text.ends_with('|');
+        let mut columns = 0;
+        if text.contains('|') {
+            for cell in cell_spans(source, header) {
+                columns += 1;
+                delimited &= cell.start < cell.end && cell.end < header.end;
+            }
+        }
         Self {
             start,
-            scanned: start + 1,
+            scanned: start,
             alignments: vec![Alignment::None; columns],
             completed: 0,
             saw_dash: false,
-            stage: SeparatorStage::Start,
+            delimited,
+            plain_header: markstream
+                && delimited
+                && !inline::needs_markup(text, Syntax::Gfm)
+                && !inline::needs_markstream_markup(text),
+            stage: SeparatorStage::Initial,
         }
     }
 
@@ -363,13 +376,15 @@ impl SeparatorProbe {
                 continue;
             }
             self.stage = match (self.stage, byte) {
+                (Initial, b' ' | b'\t') => Initial,
+                (Initial, b'|') => Start,
                 (Start, b' ' | b'\t') => Start,
-                (Start, b':') => {
+                (Initial | Start, b':') => {
                     self.alignments[self.completed] = Alignment::Left;
                     alignment_changed = true;
                     LeadingColon
                 }
-                (Start | LeadingColon | Dashes, b'-') => {
+                (Initial | Start | LeadingColon | Dashes, b'-') => {
                     self.saw_dash = true;
                     Dashes
                 }
@@ -393,7 +408,7 @@ impl SeparatorProbe {
         }
         self.scanned = end;
         (
-            self.saw_dash && !matches!(self.stage, Invalid),
+            !matches!(self.stage, Invalid),
             alignment_changed || self.ready() != was_ready,
         )
     }
@@ -653,6 +668,16 @@ impl PreviewPrefix {
     }
 }
 
+const MAX_PREVIEW_BYTES: usize = 1024;
+
+#[derive(Clone, Copy)]
+enum PreviewTail {
+    Plain,
+    Destination,
+    Closed,
+    Text(u16),
+}
+
 pub(crate) struct Engine {
     options: Options,
     batch: bool,
@@ -669,6 +694,7 @@ pub(crate) struct Engine {
     preview: Option<BlockId>,
     row_preview_end: usize,
     inline_preview: Option<(BlockId, usize)>,
+    preview_tail: Option<PreviewTail>,
     capped_inline_preview: Option<(BlockId, usize)>,
     preview_prefix: PreviewPrefix,
     preview_state: Option<Box<PreviewState>>,
@@ -711,6 +737,7 @@ impl Engine {
             preview: None,
             row_preview_end: 0,
             inline_preview: None,
+            preview_tail: None,
             capped_inline_preview: None,
             preview_prefix: PreviewPrefix::default(),
             preview_state: None,
@@ -761,6 +788,61 @@ impl Engine {
 
     pub(crate) fn metrics(&self) -> Metrics {
         self.metrics
+    }
+
+    #[inline]
+    pub(crate) fn extend_preview(&mut self, source: &str, out: &mut Vec<Change>) -> bool {
+        let Some(tail) = self.preview_tail else {
+            return false;
+        };
+        // Only a standard root draft can set preview_tail. Every accepted
+        // suffix excludes line endings and cannot open a different block.
+        let draft = self.draft.as_ref().unwrap();
+        let added = &source[self.scan..];
+        let extend = source.len() - draft.inline_start <= MAX_PREVIEW_BYTES
+            && match tail {
+                PreviewTail::Destination => plain_link_tail(added),
+                PreviewTail::Closed => blank(added),
+                // For a short line with a full SIMD lane of new input the regular
+                // probe can also rule out punctuation and cross-chunk autolinks.
+                PreviewTail::Plain
+                    if added.len() >= 16 && source.len() - draft.inline_start < 128 =>
+                {
+                    self.metrics.preview_probe_bytes += self.scan - draft.inline_start;
+                    !self.inline_preview_candidate(&source[draft.inline_start..])
+                }
+                PreviewTail::Plain | PreviewTail::Text(_) => plain_prose(added),
+            };
+        if !extend {
+            self.preview_tail = None;
+            return false;
+        }
+        let draft = self.draft.as_mut().unwrap();
+        let id = draft.id;
+        out.push(Change::AppendText {
+            id,
+            span: Span::new(self.scan, source.len()),
+        });
+        if let PreviewTail::Text(offset) = tail {
+            let visible = added.trim_end_matches([' ', '\t']);
+            if !visible.is_empty() {
+                let stop = self.scan + visible.len();
+                out.push(Change::AppendPreviewText {
+                    id,
+                    span: Span::new(draft.inline_start + usize::from(offset), stop),
+                });
+                self.preview_tail = Some(PreviewTail::Text((stop - draft.inline_start) as u16));
+            }
+        }
+        self.metrics.input_bytes = source.len();
+        self.metrics.preview_probe_bytes += added.len();
+        self.metrics.scanned_bytes += added.len();
+        self.scan = source.len();
+        draft.published = self.scan;
+        if !matches!(tail, PreviewTail::Plain) {
+            self.inline_preview = Some((id, self.scan));
+        }
+        true
     }
 
     pub(crate) fn consume(
@@ -1015,7 +1097,7 @@ impl Engine {
             {
                 return Ok(());
             }
-            self.partial(source, &mut output);
+            self.partial(source, appended_bytes, &mut output);
             if self.options.preview == Preview::Ai {
                 self.preview_inline(source, appended_bytes, &mut output);
             }
@@ -1190,7 +1272,25 @@ impl Engine {
         Ok(true)
     }
 
-    fn preview_container_paragraph(&mut self, source: &str, output: &mut Output<'_>) -> bool {
+    fn inline_preview_current(
+        &self,
+        source: &str,
+        appended_bytes: usize,
+        id: BlockId,
+        end: usize,
+    ) -> bool {
+        // A line ending leaves the published span unchanged, but rules out
+        // the pending outer destination of a bracketed image.
+        self.inline_preview == Some((id, end))
+            && !(end == source.len() - appended_bytes && source[..end].ends_with(")]"))
+    }
+
+    fn preview_container_paragraph(
+        &mut self,
+        source: &str,
+        appended_bytes: usize,
+        output: &mut Output<'_>,
+    ) -> bool {
         let Some(Active::Paragraph(paragraph)) = &self.active else {
             return false;
         };
@@ -1200,7 +1300,7 @@ impl Engine {
         let id = paragraph.id;
         let continuation = self.provisional_continuation(source);
         let end = continuation.map_or(paragraph.span.end, |span| span.end);
-        if self.inline_preview == Some((id, end)) {
+        if self.inline_preview_current(source, appended_bytes, id, end) {
             return true;
         }
         let body_end = continuation.map_or(paragraph.span.end, |_| paragraph.next);
@@ -1242,9 +1342,7 @@ impl Engine {
         if !self.options.custom_tags.is_empty() {
             nodes = custom_inline::group(source, nodes, end, &self.options, true);
         }
-        if self.options.markstream {
-            preview_link_around_image(source, &mut nodes);
-        }
+        preview_link_around_image(source, &mut nodes);
         if nodes.is_empty() {
             self.clear_inline_preview(id, output);
         } else {
@@ -1313,8 +1411,9 @@ impl Engine {
     }
 
     fn preview_inline(&mut self, source: &str, appended_bytes: usize, output: &mut Output<'_>) {
-        const MAX_PREVIEW_BYTES: usize = 1024;
-        if self.options.markstream && self.preview_container_paragraph(source, output) {
+        if self.options.markstream
+            && self.preview_container_paragraph(source, appended_bytes, output)
+        {
             self.capped_inline_preview = None;
             return;
         }
@@ -1338,7 +1437,9 @@ impl Engine {
             self.capped_inline_preview = None;
             return;
         };
-        if self.inline_preview == Some((id, body.end)) {
+        if self.preview == Some(id)
+            || self.inline_preview_current(source, appended_bytes, id, body.end)
+        {
             return;
         }
         let size = body.end - body.start;
@@ -1368,6 +1469,10 @@ impl Engine {
         };
         let tail = &source[prefix_end..body.end];
         self.metrics.preview_probe_bytes += inspected + tail.len();
+        let can_extend = !self.options.markstream
+            && self.active.is_none()
+            && body.end == self.scan
+            && !source[Range::from(body)].starts_with(['\\', '<', '$']);
         if self.inline_preview_candidate(tail) {
             self.metrics.preview_inline_bytes += tail.len();
             let mut nodes =
@@ -1378,10 +1483,56 @@ impl Engine {
             if !self.options.custom_tags.is_empty() {
                 nodes = custom_inline::group(source, nodes, body.end, &self.options, true);
             }
-            if self.options.markstream {
-                preview_link_around_image(source, &mut nodes);
-            }
             let trimmed = trim_span(source, body);
+            // Later URL characters can supply evidence for an earlier math opener.
+            let can_extend = can_extend
+                && !(self.options.math && memchr::memchr2(b'$', b'\\', tail.as_bytes()).is_some());
+            // Keep the visible label stable while a plain URL grows. Markstream
+            // consumers also use the partial destination on each append.
+            if !self.options.markstream
+                && let Some(crate::Inline {
+                    span,
+                    kind: crate::InlineKind::LinkPreview(link),
+                }) = nodes.last_mut()
+                && let Text::Source(destination) = &mut link.destination
+                && destination.end == body.end
+                && source[..destination.start].ends_with("](")
+                && plain_link_tail(&source[Range::from(*destination)])
+            {
+                span.end = destination.start;
+                destination.end = destination.start;
+                self.preview_tail = can_extend.then_some(PreviewTail::Destination);
+            } else if can_extend
+                && nodes
+                    .last()
+                    .is_some_and(|node| node.span.end == trimmed.end)
+            {
+                // Never extend visible prose through a withheld HTML or XML tail.
+                use crate::{Inline, InlineKind};
+                let explicit = |node: &Inline| {
+                    matches!(node.kind, InlineKind::Link(_))
+                        && source.as_bytes()[node.span.start] == b'['
+                        && source.as_bytes()[node.span.end - 1] == b')'
+                };
+                self.preview_tail = match nodes.as_slice() {
+                    [.., link] if explicit(link) => Some(PreviewTail::Closed),
+                    [
+                        ..,
+                        link,
+                        Inline {
+                            span,
+                            kind: InlineKind::Text(Text::Source(text)),
+                        },
+                    ] if explicit(link)
+                        && *span == *text
+                        && plain_prose(&source[Range::from(*text)]) =>
+                    {
+                        Some(PreviewTail::Text((text.end - body.start) as u16))
+                    }
+                    _ => None,
+                };
+            }
+            preview_link_around_image(source, &mut nodes);
             if !nodes.is_empty()
                 && !matches!(nodes.as_slice(),
                     [crate::Inline { kind: crate::InlineKind::Text(Text::Source(span)), .. }] if *span == trimmed)
@@ -1390,6 +1541,8 @@ impl Engine {
                 output.update(Change::PreviewInlines { id, nodes });
                 return;
             }
+        } else if can_extend {
+            self.preview_tail = Some(PreviewTail::Plain);
         }
         self.clear_inline_preview(id, output);
     }
@@ -2112,10 +2265,26 @@ impl Engine {
             self.clear_preview(output);
             return;
         }
-        if self.preview == Some(id) && self.row_preview_end == span.end {
+        if self.preview == Some(id) && blank(&source[self.row_preview_end..span.end]) {
+            self.row_preview_end = span.end;
             return;
         }
-        let cells = cell_spans(source, span)
+        let cells = self.preview_table_cells(source, trim_span(source, span), columns);
+        self.preview = Some(id);
+        self.row_preview_end = span.end;
+        output.update(Change::Preview {
+            id,
+            hint: Some(PreviewHint::TableRow(cells)),
+        });
+    }
+
+    fn preview_table_cells(
+        &mut self,
+        source: &str,
+        span: Span,
+        columns: usize,
+    ) -> Vec<InlineContent> {
+        cell_spans(source, span)
             .chain(std::iter::repeat(Span::new(span.end, span.end)))
             .take(columns)
             .map(|cell| {
@@ -2136,55 +2305,19 @@ impl Engine {
                 }
                 InlineContent::Parsed(nodes)
             })
-            .collect();
-        self.preview = Some(id);
-        self.row_preview_end = span.end;
-        output.update(Change::Preview {
-            id,
-            hint: Some(PreviewHint::TableRow(cells)),
-        });
+            .collect()
     }
 
-    fn partial(&mut self, source: &str, output: &mut Output<'_>) {
+    fn partial(&mut self, source: &str, appended_bytes: usize, output: &mut Output<'_>) {
         let end = self.scan;
         let start = self.line_start + self.partial_container.map_or(0, |prefix| prefix.bytes);
-        if start == end
-            && self.options.preview_table_header
-            && self.options.preview == Preview::Ai
-            && self.options.syntax == Syntax::Gfm
-            && self.containers.is_empty()
-            && self.preview.is_none()
-            && let Some(Active::Paragraph(paragraph)) = &self.active
-            && paragraph.visible
-            && paragraph.lines == 1
-            && paragraph.first.end - paragraph.first.start <= 1024
-        {
-            let header = source[Range::from(paragraph.first)].trim_matches([' ', '\t']);
-            if header.starts_with('|') && header.ends_with('|') {
-                let cells: Vec<_> = cell_spans(source, paragraph.first)
-                    .map(InlineContent::Plain)
-                    .collect();
-                if cells.len() >= 2
-                    && cells.iter().all(
-                        |cell| matches!(cell, InlineContent::Plain(span) if span.start < span.end),
-                    )
-                {
-                    self.preview = Some(paragraph.id);
-                    output.update(Change::Preview {
-                        id: paragraph.id,
-                        hint: Some(PreviewHint::Table {
-                            table: Box::new(TableData {
-                                alignments: vec![Alignment::None; cells.len()],
-                                cells,
-                            }),
-                            loading: true,
-                        }),
-                    });
-                }
-            }
-        }
+        let table_preview =
+            self.options.preview == Preview::Ai && self.options.syntax == Syntax::Gfm;
+        let early_header =
+            table_preview && self.options.preview_table_header && self.containers.is_empty();
         if self.running.is_some()
-            || start >= end
+            || start > end
+            || start == end && !(early_header && matches!(self.active, Some(Active::Paragraph(_))))
             || (self.partial_container.is_none()
                 && self.containers.iter().any(|frame| {
                     !(frame.kind.is_colon_container() || matches!(frame.kind, Kind::Html { .. }))
@@ -2194,6 +2327,10 @@ impl Engine {
         }
         let head = unindent(&source[start..end]);
         let byte = head.as_bytes().first().copied().unwrap_or(b' ');
+        if early_header && byte == b'|' && self.active.is_none() && head.len() <= MAX_PREVIEW_BYTES
+        {
+            return;
+        }
         if let Some(Active::Fence(fence)) = &mut self.active {
             if fence.lines.is_none() && fence.body.end < end {
                 if self
@@ -2246,60 +2383,68 @@ impl Engine {
             return;
         }
         if let Some(Active::Paragraph(paragraph)) = &self.active
-            && self.options.preview == Preview::Ai
-            && self.options.syntax == Syntax::Gfm
+            && table_preview
             && paragraph.lines == 1
             && paragraph.visible
-            && byte == b'|'
         {
-            let start = end - head.len();
-            let preview = self.preview_state.get_or_insert_with(Box::default);
-            if preview
-                .separator
-                .as_ref()
-                .is_none_or(|separator| separator.start != start)
-            {
-                preview.separator = Some(SeparatorProbe::new(source, start, paragraph.first));
-            }
-            let separator = preview.separator.as_mut().unwrap();
-            let (pending, alignment_changed) = separator.update(source, end);
-            // A fully delimited literal header can show a loading hint on the
-            // next root pipe. Committing a table still requires the separator.
-            let pipe_only = !pending
-                && self.options.markstream
-                && self.containers.is_empty()
-                && start == self.line_start
-                && !separator.saw_dash
-                && matches!(separator.stage, SeparatorStage::Start)
-                && (self.preview == Some(paragraph.id) || {
-                    let header = source[Range::from(paragraph.first)].trim_matches([' ', '\t']);
-                    header.starts_with('|')
-                        && header.ends_with('|')
-                        && !inline::needs_markup(header, self.options.syntax)
-                        && !inline::needs_markstream_markup(header)
-                        && !separator.alignments.is_empty()
-                        && cell_spans(source, paragraph.first).all(|span| span.start < span.end)
-                });
-            if pending || pipe_only {
-                if self.preview != Some(paragraph.id) || alignment_changed {
-                    self.preview = Some(paragraph.id);
-                    let cells = cell_spans(source, paragraph.first)
-                        .map(InlineContent::Plain)
-                        .collect();
-                    output.update(Change::Preview {
-                        id: paragraph.id,
-                        hint: Some(PreviewHint::Table {
-                            table: Box::new(TableData {
-                                alignments: separator.alignments.clone(),
-                                cells,
-                            }),
-                            loading: !separator.ready(),
-                        }),
-                    });
+            let header = paragraph.first;
+            let id = paragraph.id;
+            let early = early_header
+                && header.end - header.start <= MAX_PREVIEW_BYTES
+                && source[Range::from(header)].starts_with('|');
+            if byte == b'|' || early && matches!(byte, b' ' | b'\t' | b':' | b'-') {
+                let preview = self.preview_state.get_or_insert_with(Box::default);
+                if preview
+                    .separator
+                    .as_ref()
+                    .is_none_or(|probe| probe.start != start)
+                {
+                    preview.separator = Some(SeparatorProbe::new(
+                        source,
+                        start,
+                        header,
+                        self.options.markstream,
+                    ));
                 }
-            } else {
-                self.clear_preview(output);
+                let separator = preview.separator.as_mut().unwrap();
+                let (valid, changed) = separator.update(source, end);
+                let columns = separator.alignments.len();
+                let show_header = early && separator.delimited && columns >= 2;
+                let pipe_only = separator.plain_header
+                    && self.containers.is_empty()
+                    && head.len() == end - start;
+                if valid && (show_header || byte == b'|' && (separator.saw_dash || pipe_only)) {
+                    let loading = !separator.ready();
+                    if self.preview != Some(id) || changed && (!show_header || !loading) {
+                        self.preview = Some(id);
+                        // Delay column alignment until the whole separator is present.
+                        let alignments = if show_header && loading {
+                            vec![Alignment::None; columns]
+                        } else {
+                            separator.alignments.clone()
+                        };
+                        let cells = if show_header {
+                            self.preview_table_cells(source, header, columns)
+                        } else {
+                            cell_spans(source, header)
+                                .map(InlineContent::Plain)
+                                .collect()
+                        };
+                        output.update(Change::Preview {
+                            id,
+                            hint: Some(PreviewHint::Table {
+                                table: Box::new(TableData { alignments, cells }),
+                                loading,
+                            }),
+                        });
+                    }
+                } else {
+                    self.clear_preview(output);
+                }
+                return;
             }
+        }
+        if start == end {
             return;
         }
         self.clear_preview(output);
@@ -2347,7 +2492,23 @@ impl Engine {
                     && bare_code_marker(head)
                 || root_preview && byte.is_ascii_digit() && numeric_text_prefix(head)
         } else {
-            root_preview && matches!(byte, b'*' | b'_' | b'`') && partial_inline_start(head, false)
+            root_preview
+                && match byte {
+                    b'[' => {
+                        self.draft.is_some()
+                            || head.len() <= MAX_PREVIEW_BYTES && {
+                                // Include the closing bracket from the previous packet.
+                                let from = if self.active.is_none() {
+                                    head.len().saturating_sub(appended_bytes + 1)
+                                } else {
+                                    0
+                                };
+                                memchr::memmem::find(&head.as_bytes()[from..], b"](").is_some()
+                            }
+                    }
+                    b'*' | b'_' | b'`' => partial_inline_start(head, false),
+                    _ => false,
+                }
         };
         if !(ordinary_start(byte) || header_text || inline_text) || self.has_block_plugin(byte) {
             return;
@@ -3064,7 +3225,6 @@ impl Engine {
                     if let Some(alignments) = separator_alignments(source, line.span())
                         && alignments.len() == head_cells.clone().count()
                     {
-                        self.clear_preview(output);
                         let columns = alignments.len();
                         let mut cells = Vec::with_capacity(columns);
                         for (index, span) in head_cells.enumerate() {
@@ -3085,10 +3245,12 @@ impl Engine {
                                 status: BlockStatus::Open,
                                 data: BlockData::Table(data),
                             };
-                            if paragraph.visible {
+                            if paragraph.visible && self.options.preview == Preview::Off {
                                 output.update(Change::Replace(block));
                             } else {
-                                output.open(block, self.parent());
+                                // Replacement clears the hint without a paragraph-only frame.
+                                self.preview = None;
+                                output.done(block, paragraph.visible, self.parent());
                             }
                             None
                         };
@@ -4614,10 +4776,33 @@ fn task_marker(line: &str) -> (Option<bool>, usize) {
     (Some(checked), line.len() - trimmed.len() + 4)
 }
 
+fn plain_prose(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\t' | 0x80..=0xff))
+}
+
+#[inline]
+fn plain_link_tail(text: &str) -> bool {
+    text.bytes().all(|byte| {
+        matches!(byte,
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | 0x80..=0xff
+            | b'/' | b':' | b'.' | b'_' | b'-' | b'?' | b'=' | b'#' | b'%' | b'+' | b'&')
+    })
+}
+
 fn preview_link_around_image(source: &str, nodes: &mut Vec<crate::Inline>) {
     use crate::{Inline, InlineKind, Link};
-    let [.., before, image] = nodes.as_slice() else {
-        return;
+    let (before, image, end) = match nodes.as_slice() {
+        [.., before, image, close]
+            if matches!(image.kind, InlineKind::Image(_))
+                && image.span.end == close.span.start
+                && close.span.end == source.len()
+                && &source[Range::from(close.span)] == "]" =>
+        {
+            (before, image, close.span.end)
+        }
+        [.., before, image] => (before, image, image.span.end),
+        _ => return,
     };
     if !matches!(
         image.kind,
@@ -4654,6 +4839,9 @@ fn preview_link_around_image(source: &str, nodes: &mut Vec<crate::Inline>) {
         return;
     }
     let only_marker = visible.len() == 1;
+    if end != image.span.end {
+        nodes.pop();
+    }
     let image = nodes.pop().unwrap();
     if only_marker {
         nodes.pop();
@@ -4672,7 +4860,6 @@ fn preview_link_around_image(source: &str, nodes: &mut Vec<crate::Inline>) {
             }
         }
     }
-    let end = image.span.end;
     nodes.push(Inline {
         span: Span::new(start, end),
         kind: InlineKind::LinkPreview(Box::new(Link {

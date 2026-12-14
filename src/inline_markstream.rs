@@ -641,7 +641,7 @@ fn tag_space(input: &str) -> &str {
     input.trim_start_matches(|ch: char| ch.is_ascii_whitespace())
 }
 
-pub(super) fn pending_html_tail(
+pub(super) fn pending_html_tail<const MARKSTREAM: bool>(
     source: &str,
     leaf_start: usize,
     start: usize,
@@ -649,8 +649,17 @@ pub(super) fn pending_html_tail(
     custom: &[String],
 ) -> bool {
     let raw = &source[start..end];
-    if matches!(raw, "<" | "</") {
+    // Complete comments, declarations and processing instructions have
+    // already been consumed by html_end, including any embedded '>'.
+    if raw.starts_with("<!--")
+        || raw.starts_with("<![CDATA[")
+        || raw.starts_with("<?")
+        || raw.starts_with("<!") && raw.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic)
+    {
         return true;
+    }
+    if matches!(raw, "<" | "</") {
+        return MARKSTREAM;
     }
     let Some((name, closing, mut rest)) = tag_name(raw) else {
         return false;
@@ -661,16 +670,17 @@ pub(super) fn pending_html_tail(
         || prefix.ends_with(r"\n")
         || prefix.ends_with(r"\r");
     if rest.is_empty() {
-        return separated || configured_html_prefix(name, custom);
+        return MARKSTREAM && (separated || configured_html_prefix(name, custom));
     }
     if !separated && !configured_html(name, custom) {
         return false;
     }
+    let mut pending = MARKSTREAM;
     if closing {
-        return tag_space(rest).is_empty();
+        return pending && tag_space(rest).is_empty();
     }
     if rest == "/" {
-        return true;
+        return pending;
     }
     if !rest.as_bytes()[0].is_ascii_whitespace() {
         return false;
@@ -678,7 +688,7 @@ pub(super) fn pending_html_tail(
     loop {
         rest = tag_space(rest);
         if matches!(rest, "" | "/") {
-            return true;
+            return pending;
         }
         let mut bytes = rest.bytes();
         let Some(first) = bytes.next() else {
@@ -694,6 +704,7 @@ pub(super) fn pending_html_tail(
             .count();
         rest = &rest[name_end..];
         if let Some(value) = tag_space(rest).strip_prefix('=') {
+            pending = true;
             let value = tag_space(value);
             let Some(first) = value.as_bytes().first().copied() else {
                 return true;
@@ -718,7 +729,7 @@ pub(super) fn pending_html_tail(
             }
         }
         if !rest.is_empty() && !rest.as_bytes()[0].is_ascii_whitespace() {
-            return rest == "/";
+            return pending && rest == "/";
         }
     }
 }

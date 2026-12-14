@@ -34,6 +34,7 @@ impl Scanner {
             self.literal_dollar_close = None;
             return None;
         }
+        let mut pending_end = end;
         let (width, close, last_opener) = if opener == b'$' {
             if start > 0 && bytes[start - 1] == b'$' {
                 return None;
@@ -66,12 +67,19 @@ impl Scanner {
                     if width == 1 {
                         return None;
                     }
+                    if allow_loading && pos + 1 == end {
+                        pending_end = pos;
+                        break None;
+                    }
                     saw_other_opener = true;
                 }
                 cursor = pos + run;
             };
             (width, close, !saw_other_opener)
         } else {
+            if allow_loading && bytes[end - 1] == b'\\' && !escaped(bytes, end - 1) {
+                pending_end -= 1;
+            }
             let parens = self
                 .parentheses
                 .get_or_insert_with(|| parentheses(bytes, start, end));
@@ -83,7 +91,7 @@ impl Scanner {
         };
 
         let body_start = start + width;
-        let body_end = close.unwrap_or(end);
+        let body_end = close.unwrap_or(pending_end);
         let body = &source[body_start..body_end];
         let trimmed = body.trim();
         if trimmed.is_empty() || opener == b'$' && width == 1 && placeholder(trimmed) {
