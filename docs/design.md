@@ -92,7 +92,7 @@ An opening tag for a top-level registered tag may span physical lines, and a quo
 
 Within a registered tag body, `<!-- ... -->` and `<![CDATA[ ... ]]>` keep their source text. A same-name closing tag inside either construct does not end the body; scanning resumes from the current cursor after the closing marker arrives.
 
-Registered tags use ASCII names and match case-sensitively. A colon in a name is preserved as a literal character. Raw HTML recognized by CommonMark/GFM is delivered through its source range. [XML start tags, end tags, and empty-element tags](https://www.w3.org/TR/xml/#sec-starttags)
+Registered tags use ASCII names and match case-sensitively. A colon in a name is preserved as a literal character. A registered inline tag such as `<ns:tool/>` takes precedence over URI autolinking. During AI preview, unfinished attribute values, comments, CDATA sections and processing instructions do not produce nested Markdown previews. Raw HTML recognized by CommonMark/GFM is delivered through its source range. [XML start tags, end tags, and empty-element tags](https://www.w3.org/TR/xml/#sec-starttags)
 
 With Markstream enabled, a standalone top-level `<div>` or `<section>` is first delivered as raw HTML. If a blank line arrives while the opening tag is still unclosed, the parser reuses the block ID and promotes it to `HtmlWrapper`. The body before the blank line is read back once and delivered as Markdown child blocks; later body content is parsed incrementally line by line.
 

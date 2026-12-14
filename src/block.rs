@@ -1483,6 +1483,7 @@ impl Engine {
             if !self.options.custom_tags.is_empty() {
                 nodes = custom_inline::group(source, nodes, body.end, &self.options, true);
             }
+            let trimmed = trim_span(source, body);
             // Later URL characters can supply evidence for an earlier math opener.
             let can_extend = can_extend
                 && !(self.options.math && memchr::memchr2(b'$', b'\\', tail.as_bytes()).is_some());
@@ -1501,7 +1502,12 @@ impl Engine {
                 span.end = destination.start;
                 destination.end = destination.start;
                 self.preview_tail = can_extend.then_some(PreviewTail::Destination);
-            } else if can_extend {
+            } else if can_extend
+                && nodes
+                    .last()
+                    .is_some_and(|node| node.span.end == trimmed.end)
+            {
+                // Never extend visible prose through a withheld HTML or XML tail.
                 use crate::{Inline, InlineKind};
                 let explicit = |node: &Inline| {
                     matches!(node.kind, InlineKind::Link(_))
@@ -1527,7 +1533,6 @@ impl Engine {
                 };
             }
             preview_link_around_image(source, &mut nodes);
-            let trimmed = trim_span(source, body);
             if !nodes.is_empty()
                 && !matches!(nodes.as_slice(),
                     [crate::Inline { kind: crate::InlineKind::Text(Text::Source(span)), .. }] if *span == trimmed)

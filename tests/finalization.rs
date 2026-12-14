@@ -1163,6 +1163,10 @@ fn incremental_preview_matches_each_fresh_prefix() {
         "see [![a](u)]\r\n",
         "[a](foo\n",
         "x $[home](a=b",
+        "[ok](/doc) abc <span title='word [x](url) > more'>body</span>",
+        "[ok](/doc) tail <!-- hidden [x](url) --> text",
+        "[ok](/doc) tail <![CDATA[ hidden [x](url) ]]> text",
+        "a<b && c>d [link](/x) and `<span title='literal'>`",
     ] {
         let mut streaming = Parser::new(options.clone());
         let mut view = View::default();
@@ -1179,4 +1183,86 @@ fn incremental_preview_matches_each_fresh_prefix() {
             assert_eq!(view.hints, expected.hints, "{:?}", &source[..end]);
         }
     }
+}
+
+#[test]
+fn unfinished_inline_markup_keeps_its_payload_out_of_markdown_previews() {
+    for markstream in [false, true] {
+        let options = Options {
+            preview: Preview::Ai,
+            math: true,
+            markstream,
+            custom_tags: vec!["ns:tool".into()],
+            ..Options::default()
+        };
+        for tag in [
+            r#"<span data-x="a > [bad](url)" title='$x$ `code`'>"#,
+            r#"<ns:tool :input='{"text":"[bad](url) >"}'/>"#,
+            "<a href=https://example.org>",
+            "<!-- [bad](url) > ![image](pic) -->",
+            "<![CDATA[ [bad](url) > $x$ ]]>",
+            "<?xml data='> [bad](url)'?>",
+            "<!DOCTYPE widget [bad](url)>",
+        ] {
+            let mut parser = Parser::new(options.clone());
+            let mut view = View::default();
+            let mut changes = Vec::new();
+            parser.append("前文 ", &mut changes).unwrap();
+            view.apply(&mut changes);
+            for ch in tag.chars() {
+                parser.append(&ch.to_string(), &mut changes).unwrap();
+                view.apply(&mut changes);
+                for node in view.previews.values().flatten() {
+                    assert!(
+                        matches!(
+                            node.kind,
+                            InlineKind::Text(_) | InlineKind::Html | InlineKind::CustomTag(_)
+                        ),
+                        "{markstream} {:?} {node:?}",
+                        parser.source_text()
+                    );
+                }
+            }
+            parser.append(" [real](/docs)", &mut changes).unwrap();
+            view.apply(&mut changes);
+            let nodes = view.previews.values().next().unwrap();
+            assert!(matches!(&nodes.last().unwrap().kind, InlineKind::Link(link)
+                if link.destination.as_str(parser.source_text()) == "/docs"));
+            parser.finish(&mut changes).unwrap();
+            view.apply(&mut changes);
+            view.assert_no_previews();
+            assert_eq!(
+                view.blocks.into_values().collect::<Vec<_>>(),
+                parse(parser.source_text(), &options).unwrap().nodes
+            );
+        }
+    }
+}
+
+#[test]
+fn registered_namespaced_tags_take_precedence_over_autolinks() {
+    let source = "前文 <ns:tool/><ns:tool>正文</ns:tool> <https://example.org>";
+    let options = Options {
+        preview: Preview::Ai,
+        custom_tags: vec!["ns:tool".into()],
+        ..Options::default()
+    };
+    let (blocks, view) = final_view(source, &options);
+    view.assert_no_previews();
+    assert_eq!(blocks, parse(source, &options).unwrap().nodes);
+    let nodes = nodes_of(&blocks[0]);
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|node| matches!(&node.kind, InlineKind::CustomTag(tag)
+        if tag.status == BlockStatus::Closed && tag.tag.tag_name(source) == "ns:tool"))
+            .count(),
+        2
+    );
+    assert!(matches!(nodes.last().unwrap().kind, InlineKind::Link(_)));
+    let ordinary = parse(source, &Options::default()).unwrap();
+    assert!(matches!(
+        nodes_of(&ordinary.nodes[0])[1].kind,
+        InlineKind::Link(_)
+    ));
 }

@@ -1245,7 +1245,13 @@ fn parse_scanned<S: Storage, const MATH: bool, const MARKSTREAM: bool>(
                 InlineKind::Text(Text::Source(span(begin, i)))
             }
             b'<' => {
-                if let Some((finish, email)) = autolink_end(source, i, end) {
+                if !options.custom_tags.is_empty()
+                    && let Some(finish) =
+                        crate::custom_inline::tag_boundary(source, begin, end, &options.custom_tags)
+                {
+                    i = finish;
+                    InlineKind::Html
+                } else if let Some((finish, email)) = autolink_end(source, i, end) {
                     let label = span(i + 1, finish - 1);
                     i = finish;
                     link_generation += 1;
@@ -1260,22 +1266,21 @@ fn parse_scanned<S: Storage, const MATH: bool, const MARKSTREAM: bool>(
                         title: None,
                         children: vec![original(label.start, label.end)],
                     }))
-                } else if !options.custom_tags.is_empty()
-                    && let Some(finish) =
-                        crate::custom_inline::tag_boundary(source, begin, end, &options.custom_tags)
-                {
-                    i = finish;
-                    InlineKind::Html
                 } else if let Some(finish) = html_end(source, i, end) {
                     i = finish;
                     InlineKind::Html
-                } else if MARKSTREAM
-                    && preview
-                    && markstream::pending_html_tail(source, start, i, end, &options.custom_tags)
+                } else if preview
+                    && markstream::pending_html_tail::<MARKSTREAM>(
+                        source,
+                        start,
+                        i,
+                        end,
+                        &options.custom_tags,
+                    )
                 {
                     let tail = &source[i..end];
                     if !matches!(tail, "<" | "</")
-                        && !tail.as_bytes().contains(&b'>')
+                        && (!MARKSTREAM || !tail.as_bytes().contains(&b'>'))
                         && let Some(last) = tokens.last_mut()
                         && matches!(last.kind, TokenKind::Plain)
                         && last.span.end == i
@@ -2266,7 +2271,7 @@ fn html_end(source: &str, start: usize, end: usize) -> Option<usize> {
             }
             if matches!(bytes[i], b'\'' | b'"') {
                 let quote = bytes[i];
-                i += 1 + bytes[i + 1..end].iter().position(|b| *b == quote)? + 1;
+                i += memchr::memchr(quote, &bytes[i + 1..end])? + 2;
             } else {
                 let from = i;
                 while i < end
