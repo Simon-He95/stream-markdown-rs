@@ -1152,7 +1152,7 @@ fn parse_scanned<S: Storage, const MATH: bool, const MARKSTREAM: bool>(
                                 child_start,
                                 &mut payloads,
                                 linkify_image,
-                                preview && !bracket.image,
+                                MARKSTREAM && preview && !bracket.image,
                                 options.require_closing_strong,
                             )
                         };
@@ -3871,6 +3871,18 @@ mod tests {
         assert_eq!(final_nodes, [original(0, source.len())]);
         let ordinary = parse_preview(source, span(0, source.len()), &Options::default(), &refs);
         assert!(matches!(ordinary[0].kind, InlineKind::Strong(_)));
+    }
+
+    #[test]
+    fn standard_preview_keeps_unmatched_asterisks_in_closed_link_labels() {
+        let options = Options::default();
+        let refs = References::default();
+        let source = "see [**literal](url)";
+        let input = span(0, source.len());
+        assert_eq!(
+            parse_preview(source, input, &options, &refs),
+            parse(source, input, &options, &refs)
+        );
     }
 
     #[test]
