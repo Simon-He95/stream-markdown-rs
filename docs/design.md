@@ -40,7 +40,7 @@ Previews use grammar evidence that has already arrived. A single trigger charact
 
 | Rule | Waiting stage | Preview threshold | Confirmation or withdrawal |
 | --- | --- | --- | --- |
-| GFM table | Only the header row has arrived, or the next row so far contains only pipes and whitespace. | After a complete candidate header, the delimiter row has at least one actual hyphen, the bytes read so far can still form a valid delimiter row, and the column count does not exceed the header. A table preview may be emitted. | Confirmed when the delimiter row ends and matches the column count. Keep the paragraph when an unrecoverable character or column-count error appears. |
+| GFM table | By default, wait for a delimiter row. With `preview_table_header`, hold a root line starting with a pipe until its line break or the 1024-byte limit. | A valid separator prefix with a dash can trigger a preview. The header option also accepts a complete pipe-delimited header with at least two nonempty cells at its line break. Keep the hint while the separator is viable and defer alignment until all columns are present. | Confirmed when the delimiter row ends and matches the column count. Keep the paragraph when an unrecoverable character or column-count error appears. |
 | Lists and block quotes | An isolated `-`, `>`, `2.`, or `1. *`. A number can still continue as ordinary text. | Project the container only after the marker, the boundary required by the grammar, and the first identifiable body text for that level have all arrived. | Formal block rules decide paragraph interruption, indentation, and continuation; EOF decides a legal empty list item or empty block quote. |
 | Fenced code | Fewer opening backticks or tildes than required, or an incomplete info string. | Show a code block once the line-start position, indentation, container conditions, and complete opening fence line all satisfy the grammar; the language is read from the completed info string. | Confirming the opening fence enters `Open`. Only a confirmed closing fence line enters `Closed`. |
 | Emphasis and inline code | Only `*`, `**`, or a backtick run. | Once delimiter context is satisfied and displayable content exists, the owning paragraph can receive a provisional style. | Confirmed when paired; an unmatched delimiter is restored as literal text at the paragraph boundary or EOF. |
@@ -51,7 +51,7 @@ For example, append `A | B\n`, `|`, `-`, and `| - |\n` one at a time. The first 
 
 Once a table is confirmed, a leading `|` on a new line is enough to recognize a table row. An empty provisional cell can be delivered at that point and updated when its body arrives.
 
-The regression cases of `stream-markdown-parser` provide positive and negative examples for these rules. A single-line header must not start a table, an isolated list marker must not introduce a nested item, and an unclosed bold run must eventually fall back to text. The legacy table preview also stayed loading when the second row held only pipes or later a full-width colon. The new native AI rules require actual delimiter evidence; those prefixes are recorded as migration differences, and the legacy assertions and the new rule assertions are kept separately. Differential comparison checks observable behavior, and the difference report names each case and prefix. [Table regression](../test/original/table-loading-midstate.test.ts) · [Ordered-list regression](../test/behavior/ordered-list-streaming-jitter.test.ts) · [Unclosed-bold regression](../test/behavior/final-unclosed-strong-literal.test.ts)
+The regression cases of `stream-markdown-parser` provide positive and negative examples for these rules. An unfinished first line cannot establish a table. In Markstream mode a pipe on the next line can preview a fully delimited plain header before the first dash. An invalid separator, including a full-width colon, withdraws the native hint. [Table regression](../test/original/table-loading-midstate.test.ts) · [Ordered-list regression](../test/behavior/ordered-list-streaming-jitter.test.ts) · [Unclosed-bold regression](../test/behavior/final-unclosed-strong-literal.test.ts)
 
 ## Nodes, states, and the Rust API
 
@@ -155,7 +155,7 @@ Table delimiter rows, reference previews, and math previews share one working st
 
 `finish()` consumes the last line, settles pending references and active blocks, and returns with every block `Closed` or `Incomplete` and every preview cleared. Repeated completion emits no new changes; appending afterwards returns the session-finished error.
 
-Markstream's AI preview uses `InlineKind::CodePreview` for inline code that has content but is still waiting for its closing backticks. Completion delivers `InlineKind::Code`; an unmatched delimiter at finalization stays literal text. Paragraphs and provisional table rows share the same kinds, so a TUI can reuse one set of renderers and status styles.
+AI preview uses `InlineKind::CodePreview` for inline code that has content but is still waiting for its closing backticks. Completion delivers `InlineKind::Code`; an unmatched delimiter at finalization stays literal text. Paragraphs and provisional table rows share the same kinds, so a TUI can reuse one set of renderers and status styles.
 
 ### Source and incremental output
 
@@ -187,7 +187,9 @@ The session keeps one copy of the source. Contiguous text is expressed as a half
 
 A reference definition may span lines, and completing a title or later text can affect whether it holds. Wait for the block rule to confirm it, then notify waiters. A late definition can affect bracket binding and nesting, so reparse the smallest complete inline context rather than replacing a single link field. Extensions that affect display order, such as footnotes, register dependencies independently. The longest unresolved span depends on the grammar; the cache boundary is determined by grammar state.
 
-AI previews for active paragraphs and headings cache only confirmed plain-text prefix ranges. Lexical probing resumes from the last safe whitespace boundary, while the original range is still used to decide inline delimiters and emit updates. When a character cannot be proven stable, later context is retained. The cache does not copy source or nodes. `Metrics` records bytes submitted to preview probing and lexical entry points separately.
+In standard AI mode a trailing link can display just its label from `](` onward. While a simple URL grows, the base text advances and the overlay stays anchored at the opening parenthesis. A syntax boundary resumes inline parsing. Markstream continues to deliver partial destinations. Plain prose following a confirmed link can extend an existing text node with `AppendPreviewText`. Trailing spaces stay pending until more text arrives.
+
+AI previews for active paragraphs and headings cache confirmed plain-text prefix ranges. Lexical probing resumes from the last safe whitespace boundary, while the original range is still used to decide inline delimiters and emit updates. When a character cannot be proven stable, later context is retained. The cache does not copy source or nodes. `Metrics` records bytes submitted to preview probing and lexical entry points separately.
 
 Later work uses scan counts and allocation profiles to decide whether to introduce small-object inlining, range compression, SIMD scanning, or additional hot caches. The first version's cache focuses on resuming, skipping stable blocks, and locating real invalidation.
 

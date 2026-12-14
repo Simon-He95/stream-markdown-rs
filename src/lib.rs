@@ -78,7 +78,8 @@ pub struct Options {
     pub syntax: Syntax,
     /// Provisional AI previews. Off by default.
     pub preview: Preview,
-    /// Preview a complete pipe-delimited header before its separator arrives.
+    /// In GFM AI mode, hold a root line starting with a pipe for up to 1024 bytes.
+    /// Preview a complete, delimited header at the line break while its separator arrives.
     pub preview_table_header: bool,
     /// Enables math syntax and math blocks.
     pub math: bool,
@@ -642,6 +643,9 @@ impl StreamState {
             return Ok(());
         }
         let start = out.len();
+        if engine.extend_preview(source, out) {
+            return Ok(());
+        }
         if let Err(error) = engine.consume(source, false, block::Output::Stream(out, start)) {
             out.truncate(start);
             self.finished_metrics = engine.metrics();

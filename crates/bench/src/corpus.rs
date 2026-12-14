@@ -28,6 +28,14 @@ pub fn source(case: &str, target: usize) -> Option<String> {
             "",
         ),
         "mixed" => ("", MIXED, ""),
+        "line-link" => ("", "[home](https://example.org/foo/bar) hello\n\n", ""),
+        "query-link" => {
+            let unit = format!(
+                "URL [go](https://example.org/?x=1&y={})\n\n",
+                "x".repeat(960)
+            );
+            return Some(unit.repeat((target / unit.len()).max(1)));
+        }
         "long-paragraph" => (
             "",
             "中文 **strong** and [link](/docs) with `code` 🙂. ",

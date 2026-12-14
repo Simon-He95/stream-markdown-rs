@@ -1769,6 +1769,8 @@ fn an_incomplete_table_row_is_previewed_then_committed_once() {
     assert_eq!(parser.source(*first), "1");
     assert_eq!(parser.source(*second), "");
     changes.clear();
+    parser.append("  ", &mut changes).unwrap();
+    assert!(changes.is_empty());
     parser.append("2 |\n", &mut changes).unwrap();
     assert!(matches!(changes.as_slice(),
         [Change::Preview { id: cleared, hint: None }, Change::AddRow { id: committed, .. }] if *cleared == id && *committed == id));
@@ -2823,4 +2825,104 @@ fn waiting_reference_header_does_not_create_a_visible_paragraph() {
                 .collect::<Vec<_>>()
         );
     }
+}
+
+#[test]
+fn a_split_math_closer_keeps_the_preview_body_intact() {
+    for (open, first, last) in [("$$", "$", "$"), (r"\(", "\\", ")")] {
+        let options = Options {
+            math: true,
+            preview: Preview::Ai,
+            ..Options::default()
+        };
+        let mut parser = Parser::new(options.clone());
+        let mut changes = Vec::new();
+        let mut view = View::default();
+        let prefix = format!("公式 {open}x");
+        for (chunk, pending) in [(prefix.as_str(), true), (first, true), (last, false)] {
+            parser.append(chunk, &mut changes).unwrap();
+            assert!(
+                matches!(changes.last(), Some(Change::PreviewInlines { nodes, .. })
+                if matches!(nodes.as_slice(), [_, Inline { kind: InlineKind::Math { body, loading }, .. }]
+                    if body.as_str(parser.source_text()) == "x" && *loading == pending)),
+                "{changes:?}"
+            );
+            view.apply(&mut changes);
+        }
+        parser.finish(&mut changes).unwrap();
+        view.apply(&mut changes);
+        assert_eq!(
+            view.blocks.into_values().collect::<Vec<_>>(),
+            parse(parser.source_text(), &options).unwrap().nodes
+        );
+    }
+}
+
+#[test]
+fn pending_inline_code_shields_link_and_math_markers() {
+    let mut parser = Parser::new(Options {
+        preview: Preview::Ai,
+        math: true,
+        ..Options::default()
+    });
+    let mut changes = Vec::new();
+    parser.append("看 `[x]($x", &mut changes).unwrap();
+    assert!(
+        matches!(changes.last(), Some(Change::PreviewInlines { nodes, .. })
+        if matches!(&nodes.last().unwrap().kind, InlineKind::CodePreview(text) if text.as_str(parser.source_text()) == "[x]($x"))
+    );
+    changes.clear();
+    parser.append("`", &mut changes).unwrap();
+    assert!(
+        matches!(changes.last(), Some(Change::PreviewInlines { nodes, .. })
+        if matches!(&nodes.last().unwrap().kind, InlineKind::Code(_)))
+    );
+}
+
+#[test]
+fn growing_link_destination_keeps_one_label_overlay_until_a_boundary() {
+    let mut parser = Parser::new(Options {
+        preview: Preview::Ai,
+        ..Options::default()
+    });
+    let mut changes = Vec::new();
+    parser.append("see [文档](", &mut changes).unwrap();
+    assert!(
+        matches!(changes.last(), Some(Change::PreviewInlines { nodes, .. })
+        if matches!(nodes.last().unwrap().kind, InlineKind::LinkPreview(_)))
+    );
+    let parsed = parser.metrics().preview_inline_bytes;
+    for chunk in ["https://", "example.org/?q=网页&id=", &"p".repeat(800)] {
+        changes.clear();
+        parser.append(chunk, &mut changes).unwrap();
+        assert!(matches!(changes.as_slice(), [Change::AppendText { .. }]));
+    }
+    assert_eq!(parser.metrics().preview_inline_bytes, parsed);
+    changes.clear();
+    parser.append(" invalid", &mut changes).unwrap();
+    assert!(
+        matches!(changes.last(), Some(Change::PreviewInlines { nodes, .. })
+        if !nodes.iter().any(|node| matches!(node.kind, InlineKind::LinkPreview(_))))
+    );
+}
+
+#[test]
+fn confirmed_ai_table_does_not_publish_a_transient_paragraph() {
+    let mut parser = Parser::new(Options {
+        preview: Preview::Ai,
+        preview_table_header: true,
+        ..Options::default()
+    });
+    let mut changes = Vec::new();
+    parser.append("| A | B |\n|-|-|\n", &mut changes).unwrap();
+    assert!(matches!(
+        changes.as_slice(),
+        [Change::Insert {
+            block: Block {
+                data: BlockData::Table(_),
+                ..
+            },
+            ..
+        }]
+    ));
 }

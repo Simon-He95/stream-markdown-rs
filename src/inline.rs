@@ -22,7 +22,7 @@ pub struct Inline {
 pub enum InlineKind {
     Text(Text),
     Code(Text),
-    /// A Markstream AI preview whose closing delimiter has yet to arrive.
+    /// An AI preview whose closing delimiter has yet to arrive.
     ///
     /// Preview nodes never survive finalization; an unmatched run becomes literal text.
     CodePreview(Text),
@@ -38,7 +38,8 @@ pub enum InlineKind {
     Highlight(Vec<Inline>),
     Insert(Vec<Inline>),
     Link(Box<Link>),
-    /// A provisional link whose destination has not closed.
+    /// A provisional link whose destination has not closed. The destination can
+    /// stay empty while more URL bytes arrive. Only confirmed links are actionable.
     ///
     /// Preview nodes never survive finalization.
     LinkPreview(Box<Link>),
@@ -889,6 +890,23 @@ fn parse_with<S: Storage, const MATH: bool, const MARKSTREAM: bool>(
     let Some(first) = first else {
         return plain_or_autolink::<MARKSTREAM>(source, span, gfm_autolink);
     };
+    if !MARKSTREAM && preview.is_some() && scan_start + first == start {
+        let marker = source.as_bytes()[start];
+        let last = source.as_bytes()[end - 1];
+        let terminal = match marker {
+            b'[' => last == b')',
+            b'*' | b'_' | b'`' => {
+                last == marker && !gfm_autolink && !options.require_closing_strong
+            }
+            _ => false,
+        };
+        if terminal
+            && (!MATH || !source.as_bytes()[start..end].contains(&b'$'))
+            && let Some(node) = simple_terminal_inline(source, span, start, marker, options.syntax)
+        {
+            return InlineContent::Parsed(singleton(node));
+        }
+    }
     let lex = LexStart {
         span,
         first: scan_start + first,
@@ -1027,7 +1045,7 @@ fn parse_scanned<S: Storage, const MATH: bool, const MARKSTREAM: bool>(
                 if let Some(close) = end_code_span(bytes, n, end, n - begin, &mut backticks) {
                     i = close + n - begin;
                     InlineKind::Code(code_content(source, n, close))
-                } else if MARKSTREAM && preview && n - begin == 1 && n < end {
+                } else if preview && n - begin == 1 && n < end {
                     i = memchr::memchr2(b'\n', b'\r', &bytes[n..end])
                         .map_or(end, |offset| n + offset);
                     if i == n {
@@ -1111,14 +1129,14 @@ fn parse_scanned<S: Storage, const MATH: bool, const MARKSTREAM: bool>(
                     && (bracket.image || bracket.link_generation == link_generation)
                 {
                     let open = tokens[bracket.token].span;
-                    if let Some(target) = link_target::<MARKSTREAM>(
+                    if let Some(target) = link_target(
                         source,
                         span(open.end, begin),
                         i,
                         end,
                         refs,
                         unresolved.as_deref_mut(),
-                        lex.preview_end.filter(|_| bracket.image || MARKSTREAM),
+                        lex.preview_end,
                     ) {
                         let child_start = bracket.token + 1;
                         let linkify_image = gfm_autolink && bracket.image;
@@ -1536,7 +1554,7 @@ fn finish_tokens<S: Storage, const MARKSTREAM: bool>(
     {
         let count = head - start;
         // Keep short runs from growing the output through 4, 8, then 16 slots.
-        if (9..=16).contains(&count) {
+        if (9..=16).contains(&count) || preview && (5..=8).contains(&count) {
             output.reserve_exact(count);
         }
         for &token in &tokens[start..] {
@@ -1994,7 +2012,7 @@ struct Target {
     loading: bool,
 }
 
-fn link_target<const MARKSTREAM: bool>(
+fn link_target(
     source: &str,
     label: Span,
     next: usize,
@@ -2016,7 +2034,7 @@ fn link_target<const MARKSTREAM: bool>(
         }
         if let Some(preview_end) = preview_end
             && let Some((end, destination, title)) =
-                pending_inline::<MARKSTREAM>(source, next + 1, end, preview_end)
+                pending_inline(source, next + 1, end, preview_end)
         {
             return Some(Target {
                 end,
@@ -2061,7 +2079,7 @@ fn link_target<const MARKSTREAM: bool>(
     }
 }
 
-fn pending_inline<const MARKSTREAM: bool>(
+fn pending_inline(
     source: &str,
     start: usize,
     end: usize,
@@ -2072,7 +2090,7 @@ fn pending_inline<const MARKSTREAM: bool>(
     if start == end {
         return Some((end, span(start, end), None));
     }
-    let angle = MARKSTREAM && bytes[start] == b'<';
+    let angle = bytes[start] == b'<';
     let destination = if angle {
         let (destination, tail) = angle_destination(bytes, start, end)?;
         // The opening delimiter establishes a draft link, but its destination
@@ -2088,10 +2106,9 @@ fn pending_inline<const MARKSTREAM: bool>(
         if tail == end && (angle || destination.start != destination.end) {
             return Some((end, destination, None));
         }
-        if MARKSTREAM && destination.start != destination.end && tail < end {
+        if tail < end {
             let title_start = skip_link_space(bytes, tail, end)?;
-            if title_start > tail && title_start < end && matches!(bytes[title_start], b'\'' | b'"')
-            {
+            if title_start > tail && title_start < end {
                 let (title, after_title) =
                     read_link_title::<true>(source, title_start, preview_end)?;
                 if skip_link_space(bytes, after_title, preview_end)? == preview_end {
@@ -3337,7 +3354,7 @@ mod tests {
     }
 
     #[test]
-    fn markstream_previews_quoted_titles_without_closing_the_link() {
+    fn previews_quoted_titles_without_closing_the_link() {
         let options = Options {
             markstream: true,
             ..Options::default()
@@ -3377,10 +3394,9 @@ mod tests {
                     .all(|node| node.span != input || !matches!(node.kind, InlineKind::Link(_))),
                 "{source}"
             );
-            assert!(
-                parse_preview(source, input, &Options::default(), &refs)
-                    .iter()
-                    .all(|node| !matches!(node.kind, InlineKind::LinkPreview(_))),
+            assert_eq!(
+                parse_preview(source, input, &Options::default(), &refs),
+                preview,
                 "{source}"
             );
         }
